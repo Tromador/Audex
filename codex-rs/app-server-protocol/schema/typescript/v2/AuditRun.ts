@@ -5,6 +5,10 @@ import type { AuditReviewerStatus } from "./AuditReviewerStatus";
 
 export type AuditRun = { runId: string, targets: Array<string>, createdAt: string,
 /**
+ * Originating Codex conversation, when recorded.
+ */
+originThreadId?: string,
+/**
  * All retained attempts, in reviewer then attempt order.
  */
 reviewers: Array<AuditReviewerStatus>, complete: boolean, summary: string | null, sourceNotice: string, };

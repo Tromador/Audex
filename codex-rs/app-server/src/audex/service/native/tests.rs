@@ -80,6 +80,7 @@ async fn fixture(temp: &tempfile::TempDir) -> Result<(Config, RunRecord, StaticM
         guidance: Some("Keep the full operator guidance".into()),
         reviewers: vec![selection()],
         created_at: record::now(),
+        origin_thread_id: None,
         conversation: None,
     };
     let models = StaticModelsManager::new(

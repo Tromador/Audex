@@ -288,7 +288,7 @@ impl AuditService {
     }
 
     pub fn start(&mut self, request: StartRequest) -> Result<RunId> {
-        self.start_with_conversation(request, None)
+        self.start_with_conversation(request, None, None)
     }
 
     /// Starts a run whose `conversation` reviewer, if any, is performed by the
@@ -297,6 +297,7 @@ impl AuditService {
         &mut self,
         request: StartRequest,
         conversation: Option<ConversationReviewer>,
+        origin_thread_id: Option<String>,
     ) -> Result<RunId> {
         ensure!(
             !request.reviewers.is_empty(),
@@ -366,6 +367,7 @@ impl AuditService {
             guidance: request.guidance,
             reviewers: request.reviewers,
             created_at: record::now(),
+            origin_thread_id,
             conversation,
         });
         record::write_json(&directory.join("run.json"), &*run)?;

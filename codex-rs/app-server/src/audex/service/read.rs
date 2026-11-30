@@ -95,6 +95,11 @@ pub(crate) fn view(directory: &Path) -> Result<AuditRun> {
             .map(|p| p.display().to_string())
             .collect(),
         created_at: run.created_at,
+        origin_thread_id: run.origin_thread_id.or_else(|| {
+            run.conversation
+                .as_ref()
+                .map(|conversation| conversation.thread_id.clone())
+        }),
         reviewers,
         complete: complete && summary.is_some(),
         summary,

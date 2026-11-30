@@ -27,7 +27,7 @@ pub struct AuditStartRequest {
     pub input: AuditInput,
     /// Base directory for the operator's relative paths.
     pub cwd: String,
-    /// Source conversation for an MCP-backed target preflight; never shown to reviewers.
+    /// Originating conversation for audit history and MCP-backed target preflight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub origin_thread_id: Option<String>,
@@ -132,6 +132,10 @@ pub struct AuditRun {
     pub run_id: String,
     pub targets: Vec<String>,
     pub created_at: String,
+    /// Originating Codex conversation, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin_thread_id: Option<String>,
     /// All retained attempts, in reviewer then attempt order.
     pub reviewers: Vec<AuditReviewerStatus>,
     pub complete: bool,

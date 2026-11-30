@@ -16,6 +16,7 @@ fn retained_fixture(route: &str) -> Result<(tempfile::TempDir, RunRecord, PathBu
         guidance: None,
         reviewers: vec![reviewer.clone()],
         created_at: "2021-02-03T04:05:06Z".into(),
+        origin_thread_id: None,
         conversation: None,
     };
     record::write_json(&temp.path().join("run.json"), &run)?;
@@ -43,6 +44,25 @@ fn retained_fixture(route: &str) -> Result<(tempfile::TempDir, RunRecord, PathBu
         "Literal transport output is separate from the structured review.",
     )?;
     Ok((temp, run, attempt))
+}
+
+#[test]
+fn legacy_audit_origin_is_recovered_from_conversation_reviewer() -> Result<()> {
+    let (temp, mut run, _) = retained_fixture("native")?;
+    let path = temp.path().join("run.json");
+    assert_eq!(read::view(temp.path())?.origin_thread_id, None);
+    let legacy = uuid::Uuid::new_v4().to_string();
+    run.conversation = Some(ConversationReviewer {
+        thread_id: legacy.clone(),
+        reviewer: 0,
+    });
+    record::write_json(&path, &run)?;
+    assert_eq!(read::view(temp.path())?.origin_thread_id, Some(legacy));
+    let explicit = uuid::Uuid::new_v4().to_string();
+    run.origin_thread_id = Some(explicit.clone());
+    record::write_json(&path, &run)?;
+    assert_eq!(read::view(temp.path())?.origin_thread_id, Some(explicit));
+    Ok(())
 }
 
 fn request(run: &RunRecord) -> codex_app_server_protocol::AuditReadRequest {

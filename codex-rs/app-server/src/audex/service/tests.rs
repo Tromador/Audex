@@ -574,6 +574,7 @@ async fn startup_interrupts_only_unfinished_attempts_and_never_relaunches() -> R
             .map(|(i, _)| selection(&format!("reviewer-{i}")))
             .collect(),
         created_at: record::now(),
+        origin_thread_id: None,
         conversation: None,
     };
     record::write_json(&directory.join("run.json"), &run)?;

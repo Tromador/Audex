@@ -10,7 +10,7 @@ export type AuditStartRequest = { input: AuditInput,
  */
 cwd: string,
 /**
- * Source conversation for an MCP-backed target preflight; never shown to reviewers.
+ * Originating conversation for audit history and MCP-backed target preflight.
  */
 originThreadId?: string, brief: string, reviewers: Array<AuditReviewer>,
 /**

@@ -383,6 +383,10 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
         page: codex_app_server_protocol::AuditListPage,
     },
+    AuditHistorySelected {
+        thread_id: ThreadId,
+        run_id: String,
+    },
     AuditDeleteRequested {
         thread_id: ThreadId,
         run: codex_app_server_protocol::AuditRun,

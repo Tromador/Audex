@@ -177,6 +177,32 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn origin_thread_is_retained_without_a_conversation_reviewer() -> Result<()> {
+    let f = Fixture::new()?;
+    let origin = uuid::Uuid::new_v4().to_string();
+    let source = f.home.path().join("example.rs");
+    std::fs::write(&source, "example")?;
+    let started = f.request("audit/start", json!({
+        "input":{"type":"paths","paths":[source]},
+        "cwd":f.home.path(),"brief":"brief","originThreadId":origin,
+        "reviewers":[{"route":"native","model":"good"}]
+    })).await?;
+    let id = started["run"]["runId"].as_str().context("run id")?;
+    assert_eq!(started["run"]["originThreadId"], origin);
+    f.wait(id).await?;
+    let record: Value = serde_json::from_slice(&std::fs::read(
+        f.home.path().join("audex/runs").join(id).join("run.json"),
+    )?)?;
+    assert_eq!(record["origin_thread_id"], origin);
+    assert!(record.get("conversation").is_none());
+    let read = f.request("audit/read", json!({"runId":id})).await?;
+    assert_eq!(read["run"]["originThreadId"], origin);
+    let page = f.request("audit/list", json!({})).await?;
+    assert_eq!(page["runs"][0]["originThreadId"], origin);
+    Ok(())
+}
+
+#[tokio::test]
 async fn rpc_uses_run_files_for_all_shapes_guidance_and_all_read_views() -> Result<()> {
     let f = Fixture::new()?;
     let first = f.home.path().join("first");

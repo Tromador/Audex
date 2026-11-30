@@ -305,6 +305,9 @@ impl App {
                     self.chat_widget.show_audit_list(page, self.audits.reports.active_id(thread_id));
                 }
             }
+            AppEvent::AuditHistorySelected { thread_id, run_id } => {
+                return self.open_audit_history(tui, app_server, thread_id, run_id).await;
+            }
             AppEvent::AuditDeleteRequested { thread_id, run } => {
                 if self.current_displayed_thread_id() == Some(thread_id) {
                     self.chat_widget.confirm_audit_delete(run);

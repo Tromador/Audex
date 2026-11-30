@@ -462,7 +462,7 @@
           "$ref": "#/definitions/AuditInput"
         },
         "originThreadId": {
-          "description": "Source conversation for an MCP-backed target preflight; never shown to reviewers.",
+          "description": "Originating conversation for audit history and MCP-backed target preflight.",
           "type": [
             "string",
             "null"

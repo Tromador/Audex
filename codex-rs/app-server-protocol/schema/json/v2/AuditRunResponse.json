@@ -84,6 +84,13 @@
         "createdAt": {
           "type": "string"
         },
+        "originThreadId": {
+          "description": "Originating Codex conversation, when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reviewers": {
           "description": "All retained attempts, in reviewer then attempt order.",
           "items": {

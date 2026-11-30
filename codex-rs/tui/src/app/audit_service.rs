@@ -132,6 +132,70 @@ impl App {
             }
         });
     }
+    pub(super) async fn open_audit_history(
+        &mut self,
+        tui: &mut tui::Tui,
+        session: &mut AppServerSession,
+        thread: ThreadId,
+        run_id: String,
+    ) -> Result<AppRunControl> {
+        if self.current_displayed_thread_id() != Some(thread) || !self.audit_available(session) {
+            return Ok(AppRunControl::Continue);
+        }
+        let client = codex_app_server_client::audit::AuditClient::new(session.request_handle());
+        let run = match client.read(codex_app_server_client::audit::read_run(run_id)).await {
+            Ok(result) => result.run,
+            Err(error) => {
+                self.chat_widget.add_error_message(format!("Could not open audit: {error}"));
+                return Ok(AppRunControl::Continue);
+            }
+        };
+        let mut destination = thread;
+        match run.origin_thread_id.as_deref() {
+            Some(id) => match ThreadId::from_string(id) {
+                Ok(origin) if origin == thread => {}
+                Ok(origin) => {
+                    match crate::lookup_session_target_with_app_server(
+                        crate::resume_picker::SessionPickerAction::Resume,
+                        session,
+                        &self.config,
+                        id,
+                    )
+                    .await
+                    {
+                        Ok(Some(target)) => {
+                            let control = self.resume_target_session(tui, session, target).await?;
+                            if !matches!(control, AppRunControl::Continue)
+                                || self.current_displayed_thread_id() != Some(origin)
+                            {
+                                return Ok(control);
+                            }
+                            destination = origin;
+                        }
+                        Ok(None) => self.chat_widget.add_info_message(
+                            "Original conversation not found; opening retained audit results only.".into(),
+                            None,
+                        ),
+                        Err(error) => {
+                            self.chat_widget.add_error_message(format!("Could not resume audit conversation: {error}"));
+                            return Ok(AppRunControl::Continue);
+                        }
+                    }
+                }
+                Err(_) => self.chat_widget.add_info_message(
+                    "Invalid originating conversation ID; opening retained audit results only.".into(),
+                    None,
+                ),
+            },
+            None => self.chat_widget.add_info_message(
+                "No originating conversation recorded; opening retained audit results only.".into(),
+                None,
+            ),
+        }
+        self.audit_opened(session, destination, run, false);
+        Ok(AppRunControl::Continue)
+    }
+
     pub(super) fn audit_opened(
         &mut self,
         session: &AppServerSession,

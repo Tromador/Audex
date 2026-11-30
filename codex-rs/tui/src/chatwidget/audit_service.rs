@@ -148,9 +148,9 @@ impl ChatWidget {
                     footer_hint: "enter select · delete remove audit · esc back".into(),
                 }),
                 actions: vec![Box::new(move |tx| {
-                    tx.send(AppEvent::AuditCommand {
+                    tx.send(AppEvent::AuditHistorySelected {
                         thread_id,
-                        args: format!("read {id}"),
+                        run_id: id.clone(),
                     })
                 })],
                 dismiss_on_select: true,
@@ -394,7 +394,7 @@ mod tests {
             chat.handle_key_event(key.into());
             let actions = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
             if key == KeyCode::Enter {
-                assert!(actions.iter().any(|e| matches!(e, AppEvent::AuditCommand { args, .. } if args == &format!("read {}", run.run_id))));
+                assert!(actions.iter().any(|e| matches!(e, AppEvent::AuditHistorySelected { run_id, .. } if run_id == &run.run_id)));
             } else {
                 assert!(actions.iter().any(|e| matches!(e, AppEvent::AuditDeleteRequested { run: selected, .. } if selected.run_id == run.run_id)));
                 assert!(
@@ -436,7 +436,7 @@ mod tests {
         second.run_id = "second".into();
         second.targets = vec!["/two/second.rs".into()];
         for (keys, active, expected) in [
-            (vec![KeyCode::Enter], Some("second"), Some("read second")),
+            (vec![KeyCode::Enter], Some("second"), Some("select second")),
             (
                 vec![KeyCode::Down, KeyCode::Down, KeyCode::Enter],
                 None,
@@ -449,7 +449,7 @@ mod tests {
                     .chain([KeyCode::Enter])
                     .collect(),
                 None,
-                Some("read second"),
+                Some("select second"),
             ),
             (vec![KeyCode::Esc], None, None),
         ] {
@@ -471,11 +471,14 @@ mod tests {
             let commands = actions
                 .iter()
                 .filter_map(|e| match e {
-                    AppEvent::AuditCommand { args, .. } => Some(args.as_str()),
+                    AppEvent::AuditCommand { args, .. } => Some(args.clone()),
+                    AppEvent::AuditHistorySelected { run_id, .. } => {
+                        Some(format!("select {run_id}"))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(commands, expected.into_iter().collect::<Vec<_>>());
+            assert_eq!(commands, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
             assert!(ops.try_recv().is_err());
         }
         let (mut chat, _, mut events, mut ops) =
@@ -535,7 +538,7 @@ mod tests {
             assert!(events.try_recv().is_err() && ops.try_recv().is_err());
             chat.handle_key_event(KeyCode::Enter.into());
             assert!(
-                matches!(events.try_recv().unwrap(), AppEvent::AuditCommand { args, .. } if args == "read second")
+                matches!(events.try_recv().unwrap(), AppEvent::AuditHistorySelected { run_id, .. } if run_id == "second")
             );
             assert_ne!(chat.bottom_pane.active_view_id(), Some("audit-history"));
         }

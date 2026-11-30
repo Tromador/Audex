@@ -2096,6 +2096,13 @@
         "createdAt": {
           "type": "string"
         },
+        "originThreadId": {
+          "description": "Originating Codex conversation, when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reviewers": {
           "description": "All retained attempts, in reviewer then attempt order.",
           "items": {
@@ -2174,7 +2181,7 @@
           "$ref": "#/definitions/AuditInput"
         },
         "originThreadId": {
-          "description": "Source conversation for an MCP-backed target preflight; never shown to reviewers.",
+          "description": "Originating conversation for audit history and MCP-backed target preflight.",
           "type": [
             "string",
             "null"

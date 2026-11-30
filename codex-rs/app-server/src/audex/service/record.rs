@@ -32,6 +32,9 @@ pub struct RunRecord {
     pub guidance: Option<String>,
     pub reviewers: Vec<ReviewerSelection>,
     pub created_at: String,
+    /// The Codex conversation that commissioned the audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_thread_id: Option<String>,
     /// The native reviewer performed by the originating conversation, if selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<ConversationReviewer>,

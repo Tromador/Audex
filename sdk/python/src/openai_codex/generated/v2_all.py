@@ -523,6 +523,10 @@ class AuditRun(BaseModel):
     )
     complete: bool
     created_at: Annotated[str, Field(alias="createdAt")]
+    origin_thread_id: Annotated[
+        str | None,
+        Field(alias="originThreadId", description="Originating Codex conversation, when recorded."),
+    ] = None
     reviewers: Annotated[
         list[AuditReviewerStatus],
         Field(description="All retained attempts, in reviewer then attempt order."),
@@ -562,7 +566,7 @@ class AuditStartRequest(BaseModel):
         str | None,
         Field(
             alias="originThreadId",
-            description="Source conversation for an MCP-backed target preflight; never shown to reviewers.",
+            description="Originating conversation for audit history and MCP-backed target preflight.",
         ),
     ] = None
     reviewers: list[AuditReviewer]

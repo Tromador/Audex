@@ -320,6 +320,7 @@ impl AuditRpc {
                         reviewers,
                     },
                     conversation,
+                    params.origin_thread_id,
                 )?;
                 Ok(ClientResponsePayload::AuditStart(AuditRunResponse {
                     run: service::read::view(&service.run_directory(id))?,
