@@ -20,11 +20,15 @@ pub use codex_protocol::sandbox::SandboxType;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
+use lru::LruCache;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 #[path = "launch.rs"]
 pub(super) mod launch;
@@ -95,13 +99,19 @@ pub struct SandboxCommand {
 /// Build this only at the execution boundary: in exec-server, or in its logical equivalent within
 /// app-server. Orchestration and transport code should retain [`PathUri`] values and defer
 /// conversion to native paths until this request is created.
-#[derive(Clone, Debug)]
+///
+/// Read-helper reuse compares this request. Keep equality derived so new launch
+/// inputs participate automatically.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxExecRequest {
     /// Controller-selected override, retained for observations without altering the sandbox command.
     pub sandbox_override: SandboxOverride,
     pub command: Vec<String>,
     /// Exact host executable when its native path cannot be represented in `command`.
     pub native_program: Option<OsString>,
+    /// Process-owned descriptor held open for the lifetime of the executor.
+    /// Only a local child of this prepared launch may inherit it.
+    pub attached_fds: Vec<i32>,
     pub cwd: PathUri,
     pub sandbox_policy_cwd: PathUri,
     pub env: HashMap<String, String>,
@@ -344,8 +354,10 @@ impl SandboxManager {
 
     /// Creates a manager that applies the narrower runtime profile required by filesystem helpers.
     pub fn for_file_system_helpers() -> Self {
+        const POLICY_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+        let cache = LruCache::new(POLICY_CACHE_CAPACITY);
         Self {
-            operation: SandboxOperation::FileSystemHelper,
+            operation: SandboxOperation::FileSystemHelper(Arc::new(Mutex::new(cache))),
             ..Self::default()
         }
     }
@@ -445,7 +457,7 @@ impl SandboxManager {
     /// Prepare filesystem and network enforcement for a command on the execution host.
     pub fn transform(
         &self,
-        request: SandboxTransformRequest<'_>,
+        mut request: SandboxTransformRequest<'_>,
     ) -> Result<WrappedSandboxCommand, SandboxTransformError> {
         let mut runtime_readable_paths = Vec::new();
         if let SandboxExecutables::Executor {
@@ -454,7 +466,7 @@ impl SandboxManager {
             arg0,
         } = request.executables
         {
-            if matches!(self.operation, SandboxOperation::FileSystemHelper) {
+            if matches!(self.operation, SandboxOperation::FileSystemHelper(_)) {
                 if !request.use_legacy_landlock {
                     runtime_readable_paths.push(codex.clone());
                     runtime_readable_paths
@@ -469,13 +481,11 @@ impl SandboxManager {
                 }
             }
         }
-        let mut command = request.command;
-        let SandboxNetwork {
-            enforce_managed_network,
-            proxy: network,
-            environment_id,
-        } = request.network;
-        let is_file_system_helper = matches!(self.operation, SandboxOperation::FileSystemHelper);
+        let command = &mut request.command;
+        let network = request.network.proxy;
+        let environment_id = request.network.environment_id;
+        let enforce_managed_network = request.network.enforce_managed_network;
+        let is_file_system_helper = matches!(self.operation, SandboxOperation::FileSystemHelper(_));
         if is_file_system_helper
             && (network.is_some() || enforce_managed_network || command.managed_network.is_some())
         {
@@ -508,12 +518,24 @@ impl SandboxManager {
         );
         let policy = PreparedLaunchPolicy::resolve(
             permissions,
-            request.sandbox_policy_cwd,
-            request.workspace_roots,
-            &runtime_readable_paths,
+            &request,
             &self.operation,
+            &runtime_readable_paths,
         )
         .map_err(SandboxTransformError::InvalidPolicy)?;
+        let linux_binding = policy.linux_binding;
+        #[cfg(unix)]
+        let linux_binding = linux_binding.map(|binding| binding.for_policy(&policy.permissions));
+        #[cfg(unix)]
+        if let SandboxSelection::Platform { preference, .. } = &mut request.selection
+            && *preference == SandboxablePreference::Auto
+            && linux_binding
+                .as_ref()
+                .is_some_and(launch::LinuxBinding::needs_encoding)
+        {
+            *preference = SandboxablePreference::Require;
+        }
+        let command = request.command;
         let backend = match request.selection {
             SandboxSelection::Explicit(sandbox) => sandbox,
             SandboxSelection::Platform {
@@ -532,6 +554,17 @@ impl SandboxManager {
                 sandbox
             }
         };
+        if policy.permissions.has_inherited_metadata()
+            && (!matches!(
+                backend,
+                SandboxType::LinuxSeccomp | SandboxType::MacosSeatbelt
+            ) || backend == SandboxType::LinuxSeccomp && request.use_legacy_landlock)
+        {
+            return Err(SandboxTransformError::InvalidPolicy(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "sandbox cannot enforce inherited metadata boundaries",
+            )));
+        }
         if is_file_system_helper && backend == SandboxType::None {
             return Err(SandboxTransformError::SandboxUnavailable);
         }
@@ -575,6 +608,7 @@ impl SandboxManager {
             sandbox_override: SandboxOverride::NoOverride,
             command: argv,
             native_program,
+            attached_fds: Vec::new(),
             cwd: command.cwd,
             sandbox_policy_cwd: request.sandbox_policy_cwd.clone(),
             env: command.env,
@@ -609,6 +643,7 @@ impl SandboxManager {
                 sandbox_exe,
                 use_legacy_landlock: request.use_legacy_landlock,
                 route: enforce_managed_network.then(|| managed_network.unwrap_or_default()),
+                binding: linux_binding,
             },
             #[cfg(target_os = "macos")]
             SandboxType::MacosSeatbelt => &mut crate::seatbelt::Seatbelt {

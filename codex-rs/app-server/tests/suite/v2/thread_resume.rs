@@ -20,6 +20,7 @@ use app_test_support::to_response;
 use app_test_support::write_chatgpt_auth;
 use chrono::Utc;
 use codex_app_server_protocol::ActivePermissionProfile;
+use codex_app_server_protocol::AgentMessageDeltaNotification;
 use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientInfo;
@@ -46,6 +47,7 @@ use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::SessionSource;
 use codex_app_server_protocol::SortDirection;
+use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadActiveFlag;
 use codex_app_server_protocol::ThreadForkParams;
 use codex_app_server_protocol::ThreadForkResponse;
@@ -76,14 +78,18 @@ use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadStatusChangedNotification;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
+use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnEnvironmentParams;
+use codex_app_server_protocol::TurnInterruptParams;
+use codex_app_server_protocol::TurnInterruptResponse;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
+use codex_app_server_protocol::TurnStartedNotification;
 use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::TurnsPage;
 use codex_app_server_protocol::UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::ARCHIVED_SESSIONS_SUBDIR;
@@ -115,6 +121,7 @@ use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource as RolloutSessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::TokenCountEvent;
 use codex_protocol::protocol::TokenUsage;
@@ -139,6 +146,7 @@ use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_remote;
 use core_test_support::skip_if_wine_exec;
 use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::StreamingSseServer;
 use core_test_support::streaming_sse::start_streaming_sse_server;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -2093,25 +2101,33 @@ async fn thread_resume_restores_collaboration_mode_from_legacy_turn_context() ->
     Ok(())
 }
 
+#[test_case(r#"extends = ":workspace""#; "active")]
+#[test_case(
+    r#"filesystem = { ":root" = "write", ":tmpdir" = "read" }"#;
+    "constrained to read-only"
+)]
 #[tokio::test]
-async fn cold_resume_reresolves_persisted_active_permission_profile() -> Result<()> {
+async fn cold_resume_reresolves_persisted_active_permission_profile(profile: &str) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
         let codex_home = TempDir::new()?;
         let previous_workspace_root = TempDir::new()?;
         let profile_workspace = TempDir::new()?;
-        write_dev_permission_config(&server.uri(), codex_home.path(), ":workspace")?;
         let profile_root = serde_json::to_string(profile_workspace.path())?;
-        writeln!(
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(codex_home.path().join("config.toml"))?,
-            "\n[permissions.dev.workspace_roots]\n{profile_root} = true"
+        MockResponsesConfig::new(&server.uri())
+            .with_approval_policy("on-request")
+            .with_root_config(r#"default_permissions = ":workspace""#)
+            .with_extra_config(&format!(
+                "[permissions.dev]\n{profile}\n[permissions.dev.workspace_roots]\n{profile_root} = true"
+            ))
+            .write(codex_home.path())?;
+        std::fs::write(
+            codex_home.path().join("requirements.toml"),
+            r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
         )?;
         let thread_id = {
             let mut mcp = TestAppServer::builder()
                 .with_codex_home(codex_home.path())
-                .without_managed_config()
                 .build_initialized()
                 .await?;
             let thread_id = materialize_dev_permission_thread(&mut mcp, history_mode).await?;
@@ -2328,6 +2344,13 @@ async fn cold_resume_permission_overrides_win_over_persisted_profile() -> Result
     AppSandboxPolicy::ReadOnly { network_access: false };
     "saved read-only wins before incompatible default validation"
 )]
+#[cfg_attr(unix, test_case(
+    SandboxMode::ReadOnly,
+    "scoped",
+    "",
+    AppSandboxPolicy::ReadOnly { network_access: false };
+    "repeated resume under scoped writable default"
+))]
 #[tokio::test]
 async fn cold_resume_without_active_permission_profile_restores_base_permissions(
     saved_sandbox: SandboxMode,
@@ -2338,8 +2361,8 @@ async fn cold_resume_without_active_permission_profile_restores_base_permissions
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
-    // Only deny-read names a path on the app-server host.
-    let local = requirements.contains("deny_read");
+    // Deny-read and scoped permissions use paths on the app-server host.
+    let local = requirements.contains("deny_read") || configured_default == "scoped";
     let thread_id = {
         let mut builder = TestAppServer::builder()
             .with_codex_home(codex_home.path())
@@ -2376,29 +2399,40 @@ async fn cold_resume_without_active_permission_profile_restores_base_permissions
         thread.id
     };
 
-    MockResponsesConfig::new(&server.uri())
+    let mut config = MockResponsesConfig::new(&server.uri())
         .with_approval_policy("on-request")
-        .with_root_config(&format!("default_permissions = \"{configured_default}\""))
-        .write(codex_home.path())?;
-    std::fs::write(codex_home.path().join("requirements.toml"), requirements)?;
-    let mut builder = TestAppServer::builder().with_codex_home(codex_home.path());
-    if local {
-        builder = builder.without_auto_env();
+        .with_root_config(&format!("default_permissions = \"{configured_default}\""));
+    if configured_default == "scoped" {
+        config = config.with_extra_config(
+            r#"[permissions.scoped.filesystem]
+":minimal" = "read"
+":workspace_roots" = "write"
+"#,
+        );
     }
-    let mut mcp = builder.build_initialized().await?;
-    let resume_id = mcp
-        .send_thread_resume_request(ThreadResumeParams {
-            thread_id,
-            ..Default::default()
-        })
-        .await?;
-    let response: ThreadResumeResponse =
-        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
-    assert_eq!(
-        (response.sandbox, response.approval_policy),
-        (expected, AskForApproval::Never),
-        "requirements: {requirements}"
-    );
+    config.write(codex_home.path())?;
+    std::fs::write(codex_home.path().join("requirements.toml"), requirements)?;
+    for _ in 0..2 {
+        let mut builder = TestAppServer::builder().with_codex_home(codex_home.path());
+        if local {
+            builder = builder.without_auto_env();
+        }
+        let mut mcp = builder.build_initialized().await?;
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: thread_id.clone(),
+                ..Default::default()
+            })
+            .await?;
+        let response: ThreadResumeResponse =
+            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+        assert_eq!(
+            (&response.sandbox, response.approval_policy),
+            (&expected, AskForApproval::Never),
+            "requirements: {requirements}"
+        );
+        timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
+    }
     Ok(())
 }
 
@@ -3567,8 +3601,9 @@ async fn thread_resume_keeps_tool_paused_goal_paused() -> Result<()> {
         create_request_user_input_sse_response("confirm-goal")?,
         responses::sse(vec![
             responses::ev_response_created("create-goal"),
-            responses::ev_function_call(
+            responses::ev_function_call_with_namespace(
                 "create-goal-call",
+                "goals",
                 "create_goal",
                 r#"{"objective":"keep polishing"}"#,
             ),
@@ -3576,7 +3611,12 @@ async fn thread_resume_keeps_tool_paused_goal_paused() -> Result<()> {
         ]),
         responses::sse(vec![
             responses::ev_response_created("pause-goal"),
-            responses::ev_function_call("pause-goal-call", "update_goal", r#"{"status":"paused"}"#),
+            responses::ev_function_call_with_namespace(
+                "pause-goal-call",
+                "goals",
+                "update_goal",
+                r#"{"status":"paused"}"#,
+            ),
             responses::ev_completed("pause-goal"),
         ]),
         create_final_assistant_message_sse_response("The goal is paused.")?,
@@ -4117,8 +4157,9 @@ async fn check_thread_goal_continuation_program(enrolled: bool) -> Result<()> {
     let (server, _response_completions) = start_streaming_sse_server(vec![
         ungated_goal_response(responses::sse(vec![
             responses::ev_response_created("create-original-goal"),
-            responses::ev_function_call(
+            responses::ev_function_call_with_namespace(
                 "create-original-goal-call",
+                "goals",
                 "create_goal",
                 r#"{"objective":"keep its original owner","token_budget":100}"#,
             ),
@@ -4693,8 +4734,27 @@ async fn thread_resume_emits_restored_token_usage_before_next_turn() -> Result<(
     Ok(())
 }
 
+async fn append_compaction_with_context(path: &Path, cwd: &Path, turn_id: &str) -> Result<()> {
+    let checkpoint = serde_json::from_value(json!({
+        "message": "summary", "replacement_history": [], "window_number": 1,
+    }))?;
+    append_rollout_item_to_path(path, &RolloutItem::Compacted(checkpoint)).await?;
+    let context = serde_json::from_value(json!({
+        "turn_id": turn_id,
+        "cwd": cwd,
+        "approval_policy": "never",
+        "sandbox_policy": {"type": "read-only"},
+        "model": "gpt-5.4",
+        "summary": "auto",
+    }))?;
+    append_rollout_item_to_path(path, &RolloutItem::TurnContext(context)).await?;
+    Ok(())
+}
+
+#[test_case(false; "explicit turn start")]
+#[test_case(true; "compaction inside the last turn")]
 #[tokio::test]
-async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<()> {
+async fn cold_paginated_resume_restores_usage_without_loading_turns(compacted: bool) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
@@ -4713,6 +4773,7 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
         &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: canonical_turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,
@@ -4721,6 +4782,9 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
         })),
     )
     .await?;
+    if compacted {
+        append_compaction_with_context(&path, codex_home.path(), canonical_turn_id).await?;
+    }
     append_rollout_item_to_path(
         &path,
         &RolloutItem::EventMsg(EventMsg::TokenCount(TokenCountEvent {
@@ -4771,17 +4835,20 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
     assert_eq!(notification.thread_id, thread.id);
     assert_eq!(notification.turn_id, canonical_turn_id);
     assert_eq!(notification.token_usage.total.total_tokens, 150);
+    assert_eq!(notification.token_usage.last.total_tokens, 90);
+    assert_eq!(notification.token_usage.model_context_window, Some(200_000));
 
     let turns_id = app_server
         .send_thread_turns_list_request(ThreadTurnsListParams {
             thread_id: thread.id,
+            defer_images: false,
             cursor: None,
             limit: Some(1),
             sort_direction: Some(SortDirection::Desc),
             items_view: Some(TurnItemsView::NotLoaded),
         })
         .await?;
-    let turns: ThreadTurnsListResponse =
+    let turns: TurnsPage =
         timeout(DEFAULT_READ_TIMEOUT, app_server.read_response(turns_id)).await??;
     assert_eq!(notification.turn_id, turns.data[0].id);
 
@@ -4820,8 +4887,12 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
     Ok(())
 }
 
+#[test_case(false; "implicit turn")]
+#[test_case(true; "rolled back compacted turn")]
 #[tokio::test]
-async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Result<()> {
+async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous(
+    rolled_back: bool,
+) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
@@ -4835,6 +4906,16 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Resul
         /*git_info*/ None,
     )?;
     let path = rollout_path(codex_home.path(), filename_ts, &conversation_id);
+    if rolled_back {
+        append_compaction_with_context(&path, codex_home.path(), "rolled-back-turn").await?;
+        append_rollout_item_to_path(
+            &path,
+            &RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+                num_turns: 1,
+            })),
+        )
+        .await?;
+    }
     append_rollout_item_to_path(
         &path,
         &RolloutItem::EventMsg(EventMsg::TokenCount(TokenCountEvent {
@@ -4860,6 +4941,7 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Resul
         &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: interrupted_turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,
@@ -4886,24 +4968,20 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Resul
     let turns_id = app_server
         .send_thread_turns_list_request(ThreadTurnsListParams {
             thread_id: thread.id,
+            defer_images: false,
             cursor: None,
             limit: Some(1),
             sort_direction: Some(SortDirection::Desc),
             items_view: Some(TurnItemsView::NotLoaded),
         })
         .await?;
-    let turns: ThreadTurnsListResponse =
+    let turns: TurnsPage =
         timeout(DEFAULT_READ_TIMEOUT, app_server.read_response(turns_id)).await??;
     assert_eq!(turns.data[0].id, interrupted_turn_id);
-    assert!(
-        timeout(
-            Duration::from_millis(100),
-            app_server.read_stream_until_notification_message("thread/tokenUsage/updated"),
-        )
-        .await
-        .is_err(),
-        "usage owned by an implicit turn must not be attributed to {interrupted_turn_id}"
-    );
+    // Usage with no known owner must not be replayed.
+    app_server
+        .assert_no_notification("thread/tokenUsage/updated", Duration::from_millis(100))
+        .await?;
 
     Ok(())
 }
@@ -4966,15 +5044,8 @@ async fn thread_resume_skips_restored_token_usage_when_turns_are_excluded() -> R
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(second_resume_id)).await??;
     assert!(resumed_again.turns.is_empty());
 
-    let second_note = timeout(
-        DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_notification_message("thread/tokenUsage/updated"),
-    )
-    .await;
-    assert!(
-        second_note.is_err(),
-        "excludeTurns=true should not replay token usage"
-    );
+    mcp.assert_no_notification("thread/tokenUsage/updated", DEFAULT_READ_TIMEOUT)
+        .await?;
 
     Ok(())
 }
@@ -5004,6 +5075,7 @@ async fn thread_resume_token_usage_replay_ignores_stale_interrupted_tail_turn() 
             "payload": serde_json::to_value(EventMsg::TurnStarted(TurnStartedEvent {
                 turn_attribution: None,
                 turn_id: stale_turn_id.to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 trace_id: None,
                 started_at: None,
@@ -5095,6 +5167,7 @@ async fn thread_resume_token_usage_replay_can_belong_to_interrupted_turn() -> Re
             "payload": serde_json::to_value(EventMsg::TurnStarted(TurnStartedEvent {
                 turn_attribution: None,
                 turn_id: interrupted_turn_id.to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 trace_id: None,
                 started_at: None,
@@ -5152,6 +5225,7 @@ async fn thread_resume_token_usage_replay_can_belong_to_interrupted_turn() -> Re
             "payload": serde_json::to_value(EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: Some(interrupted_turn_id.to_string()),
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -5418,6 +5492,7 @@ async fn thread_resume_and_read_interrupt_incomplete_rollout_turn_when_thread_is
             "payload": serde_json::to_value(EventMsg::TurnStarted(TurnStartedEvent {
                 turn_attribution: None,
                 turn_id: turn_id.to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 trace_id: None,
                 started_at: None,
@@ -5612,176 +5687,183 @@ async fn thread_resume_checkpoints_settings_without_advancing_recency() -> Resul
     Ok(())
 }
 
+async fn start_text_turn(
+    app: &mut TestAppServer,
+    thread_id: &str,
+    text: &str,
+    cwd: Option<&Path>,
+) -> Result<Turn> {
+    let TurnStartResponse { turn } = app
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: thread_id.to_string(),
+                input: vec![UserInput::Text {
+                    text: text.to_string(),
+                    text_elements: Vec::new(),
+                }],
+                cwd: cwd.map(Path::to_path_buf),
+                ..Default::default()
+            },
+        })
+        .await?;
+    Ok(turn)
+}
+
+async fn expect_turn_completed(
+    app: &mut TestAppServer,
+    thread_id: &str,
+    turn_id: &str,
+    status: TurnStatus,
+) -> Result<()> {
+    let completed: TurnCompletedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_notification("turn/completed"),
+    )
+    .await??;
+    assert_eq!(completed.thread_id, thread_id);
+    assert_eq!(completed.turn.id, turn_id);
+    assert_eq!(completed.turn.status, status);
+    Ok(())
+}
+
+async fn start_seeded_thread(app: &mut TestAppServer, cwd: Option<&Path>) -> Result<Thread> {
+    let ThreadStartResponse { thread, .. } = app
+        .start_thread(ThreadStartParams {
+            model: Some("gpt-5.4".to_string()),
+            cwd: cwd.map(|path| path.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .await?;
+    let seed = start_text_turn(app, &thread.id, "seed history", cwd).await?;
+    expect_turn_completed(app, &thread.id, &seed.id, TurnStatus::Completed).await?;
+    Ok(thread)
+}
+
+struct RunningTurn {
+    app: TestAppServer,
+    thread: Thread,
+    turn: Turn,
+    release: oneshot::Sender<()>,
+    server: StreamingSseServer,
+    home: TempDir,
+}
+
+impl RunningTurn {
+    async fn start(prompt: &str) -> Result<Self> {
+        // Hold the second response until the test resumes or interrupts this turn.
+        let (release, gate) = oneshot::channel();
+        let (server, _) = start_streaming_sse_server(vec![
+            vec![StreamingSseChunk {
+                gate: None,
+                body: create_final_assistant_message_sse_response("Done")?,
+            }],
+            vec![StreamingSseChunk {
+                gate: Some(gate),
+                body: responses::sse(vec![
+                    responses::ev_response_created("resp-2"),
+                    responses::ev_assistant_message("msg-2", "Done"),
+                    responses::ev_completed("resp-2"),
+                ]),
+            }],
+        ])
+        .await;
+        let home = TempDir::new()?;
+        mock_responses_config(server.uri()).write(home.path())?;
+        let mut app = TestAppServer::builder()
+            .with_codex_home(home.path())
+            .build_initialized()
+            .await?;
+        let thread = start_seeded_thread(&mut app, /*cwd*/ None).await?;
+        app.clear_message_buffer();
+        let turn = start_text_turn(&mut app, &thread.id, prompt, /*cwd*/ None).await?;
+        let started: TurnStartedNotification =
+            timeout(DEFAULT_READ_TIMEOUT, app.read_notification("turn/started")).await??;
+        assert_eq!(started.thread_id, thread.id);
+        assert_eq!(started.turn.id, turn.id);
+        timeout(
+            DEFAULT_READ_TIMEOUT,
+            server.wait_for_request_count(/*count*/ 2),
+        )
+        .await?;
+        Ok(Self {
+            app,
+            thread,
+            turn,
+            release,
+            server,
+            home,
+        })
+    }
+
+    async fn interrupt(mut self) -> Result<()> {
+        let _: TurnInterruptResponse = self
+            .app
+            .request(|request_id| ClientRequest::TurnInterrupt {
+                request_id,
+                params: TurnInterruptParams {
+                    thread_id: self.thread.id.clone(),
+                    turn_id: self.turn.id.clone(),
+                },
+            })
+            .await?;
+        expect_turn_completed(
+            &mut self.app,
+            &self.thread.id,
+            &self.turn.id,
+            TurnStatus::Interrupted,
+        )
+        .await?;
+        self.server.shutdown().await;
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn thread_resume_keeps_in_flight_turn_streaming() -> Result<()> {
-    let server = create_mock_responses_server_repeating_assistant("Done").await;
-    let codex_home = TempDir::new()?;
-    mock_responses_config(&server.uri()).write(codex_home.path())?;
-
-    let mut primary = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .build_initialized()
-        .await?;
-
-    let start_id = primary
-        .send_thread_start_request_with_auto_env(ThreadStartParams {
-            model: Some("gpt-5.4".to_string()),
-            ..Default::default()
-        })
-        .await?;
-    let ThreadStartResponse { thread, .. } =
-        timeout(DEFAULT_READ_TIMEOUT, primary.read_response(start_id)).await??;
-
-    let seed_turn_id = primary
-        .send_turn_start_request(TurnStartParams {
-            thread_id: thread.id.clone(),
-            client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "seed history".to_string(),
-                text_elements: Vec::new(),
-            }],
-            ..Default::default()
-        })
-        .await?;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_response_message(RequestId::Integer(seed_turn_id)),
-    )
-    .await??;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/completed"),
-    )
-    .await??;
-    primary.clear_message_buffer();
-
-    let turn_id = primary
-        .send_turn_start_request(TurnStartParams {
-            thread_id: thread.id.clone(),
-            client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "respond with docs".to_string(),
-                text_elements: Vec::new(),
-            }],
-            ..Default::default()
-        })
-        .await?;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_response_message(RequestId::Integer(turn_id)),
-    )
-    .await??;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/started"),
-    )
-    .await??;
-
-    let resume_id = primary
-        .send_thread_resume_request(ThreadResumeParams {
-            thread_id: thread.id,
-            ..Default::default()
-        })
-        .await?;
+    let mut running = RunningTurn::start("respond with docs").await?;
     let ThreadResumeResponse {
         thread: resumed_thread,
         ..
-    } = timeout(DEFAULT_READ_TIMEOUT, primary.read_response(resume_id)).await??;
+    } = running
+        .app
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: running.thread.id.clone(),
+                ..Default::default()
+            },
+        })
+        .await?;
     assert_ne!(resumed_thread.status, ThreadStatus::NotLoaded);
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/completed"),
+    assert_eq!(resumed_thread.id, running.thread.id);
+    assert!(
+        resumed_thread
+            .turns
+            .iter()
+            .any(|turn| turn.id == running.turn.id && turn.status == TurnStatus::InProgress)
+    );
+    running.release.send(()).expect("release running turn");
+    expect_turn_completed(
+        &mut running.app,
+        &running.thread.id,
+        &running.turn.id,
+        TurnStatus::Completed,
     )
-    .await??;
-
+    .await?;
+    running.server.shutdown().await;
     Ok(())
 }
 
 #[tokio::test]
 async fn thread_resume_rejects_history_when_thread_is_running() -> Result<()> {
-    let server = responses::start_mock_server().await;
-    let first_body = responses::sse(vec![
-        responses::ev_response_created("resp-1"),
-        responses::ev_assistant_message("msg-1", "Done"),
-        responses::ev_completed("resp-1"),
-    ]);
-    let second_response = responses::sse_response(responses::sse(vec![
-        responses::ev_response_created("resp-2"),
-        responses::ev_assistant_message("msg-2", "Done"),
-        responses::ev_completed("resp-2"),
-    ]))
-    .set_delay(std::time::Duration::from_millis(500));
-    let _first_response_mock = responses::mount_sse_once(&server, first_body).await;
-    let _second_response_mock = responses::mount_response_once(&server, second_response).await;
-    let codex_home = TempDir::new()?;
-    mock_responses_config(&server.uri()).write(codex_home.path())?;
-
-    let mut primary = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .build_initialized()
-        .await?;
-
-    let start_id = primary
-        .send_thread_start_request_with_auto_env(ThreadStartParams {
-            model: Some("gpt-5.4".to_string()),
-            ..Default::default()
-        })
-        .await?;
-    let ThreadStartResponse { thread, .. } =
-        timeout(DEFAULT_READ_TIMEOUT, primary.read_response(start_id)).await??;
-
-    let seed_turn_id = primary
-        .send_turn_start_request(TurnStartParams {
-            thread_id: thread.id.clone(),
-            client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "seed history".to_string(),
-                text_elements: Vec::new(),
-            }],
-            ..Default::default()
-        })
-        .await?;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_response_message(RequestId::Integer(seed_turn_id)),
-    )
-    .await??;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/completed"),
-    )
-    .await??;
-    primary.clear_message_buffer();
-
-    let thread_id = thread.id.clone();
-    let running_turn_request_id = primary
-        .send_turn_start_request(TurnStartParams {
-            thread_id: thread_id.clone(),
-            client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "keep running".to_string(),
-                text_elements: Vec::new(),
-            }],
-            ..Default::default()
-        })
-        .await?;
-    let running_turn_resp: JSONRPCResponse = timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_response_message(RequestId::Integer(running_turn_request_id)),
-    )
-    .await??;
-    let TurnStartResponse { turn: running_turn } =
-        to_response::<TurnStartResponse>(running_turn_resp)?;
-    assert_eq!(running_turn.items_view, TurnItemsView::NotLoaded);
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/started"),
-    )
-    .await??;
+    let mut running = RunningTurn::start("keep running").await?;
+    let primary = &mut running.app;
+    assert_eq!(running.turn.items_view, TurnItemsView::NotLoaded);
 
     let resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
-            thread_id: thread_id.clone(),
+            thread_id: running.thread.id.clone(),
             history: Some(vec![ResponseItem::Message {
                 status: None,
                 encrypted_content: None,
@@ -5809,97 +5891,22 @@ async fn thread_resume_rejects_history_when_thread_is_running() -> Result<()> {
         resume_err.error.message
     );
 
-    primary
-        .interrupt_turn_and_wait_for_aborted(thread_id, running_turn.id, DEFAULT_READ_TIMEOUT)
-        .await?;
-
-    Ok(())
+    running.interrupt().await
 }
 
 #[tokio::test]
 async fn thread_resume_rejects_mismatched_path_for_running_thread_id() -> Result<()> {
-    let server = responses::start_mock_server().await;
-    let first_body = responses::sse(vec![
-        responses::ev_response_created("resp-1"),
-        responses::ev_assistant_message("msg-1", "Done"),
-        responses::ev_completed("resp-1"),
-    ]);
-    let second_response = responses::sse_response(responses::sse(vec![
-        responses::ev_response_created("resp-2"),
-        responses::ev_assistant_message("msg-2", "Done"),
-        responses::ev_completed("resp-2"),
-    ]))
-    .set_delay(std::time::Duration::from_millis(500));
-    let _first_response_mock = responses::mount_sse_once(&server, first_body).await;
-    let _second_response_mock = responses::mount_response_once(&server, second_response).await;
-    let codex_home = TempDir::new()?;
-    mock_responses_config(&server.uri()).write(codex_home.path())?;
-
-    let mut primary = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .build_initialized()
-        .await?;
-
-    let start_id = primary
-        .send_thread_start_request_with_auto_env(ThreadStartParams {
-            model: Some("gpt-5.4".to_string()),
-            ..Default::default()
-        })
-        .await?;
-    let ThreadStartResponse { thread, .. } =
-        timeout(DEFAULT_READ_TIMEOUT, primary.read_response(start_id)).await??;
-
-    let seed_turn_id = primary
-        .send_turn_start_request(TurnStartParams {
-            thread_id: thread.id.clone(),
-            client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "seed history".to_string(),
-                text_elements: Vec::new(),
-            }],
-            ..Default::default()
-        })
-        .await?;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_response_message(RequestId::Integer(seed_turn_id)),
-    )
-    .await??;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/completed"),
-    )
-    .await??;
-    primary.clear_message_buffer();
-
-    let thread_id = thread.id.clone();
-    let running_turn_request_id = primary
-        .send_turn_start_request(TurnStartParams {
-            thread_id: thread_id.clone(),
-            client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "keep running".to_string(),
-                text_elements: Vec::new(),
-            }],
-            ..Default::default()
-        })
-        .await?;
-    let running_turn_resp: JSONRPCResponse = timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_response_message(RequestId::Integer(running_turn_request_id)),
-    )
-    .await??;
-    let TurnStartResponse { turn: running_turn } =
-        to_response::<TurnStartResponse>(running_turn_resp)?;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/started"),
-    )
-    .await??;
+    let mut running = RunningTurn::start("keep running").await?;
+    let primary = &mut running.app;
+    let codex_home = &running.home;
 
     #[cfg(windows)]
     {
-        let active_path = thread.path.as_ref().expect("thread should have path");
+        let active_path = running
+            .thread
+            .path
+            .as_ref()
+            .expect("thread should have path");
         let active_path_display = active_path.as_os_str().to_string_lossy();
         let equivalent_path = if let Some(path) = active_path_display.strip_prefix(r"\\?\UNC\") {
             PathBuf::from(format!(r"\\{path}"))
@@ -5910,21 +5917,17 @@ async fn thread_resume_rejects_mismatched_path_for_running_thread_id() -> Result
         } else {
             PathBuf::from(format!(r"\\?\{active_path_display}"))
         };
-        let normalized_resume_id = primary
-            .send_thread_resume_request(ThreadResumeParams {
-                thread_id: thread_id.clone(),
-                path: Some(equivalent_path),
-                ..Default::default()
+        let ThreadResumeResponse { thread, .. } = primary
+            .request(|request_id| ClientRequest::ThreadResume {
+                request_id,
+                params: ThreadResumeParams {
+                    thread_id: running.thread.id.clone(),
+                    path: Some(equivalent_path),
+                    ..Default::default()
+                },
             })
             .await?;
-        let normalized_resume_resp: JSONRPCResponse = timeout(
-            DEFAULT_READ_TIMEOUT,
-            primary.read_stream_until_response_message(RequestId::Integer(normalized_resume_id)),
-        )
-        .await??;
-        let ThreadResumeResponse { thread, .. } =
-            to_response::<ThreadResumeResponse>(normalized_resume_resp)?;
-        assert_eq!(thread.id, thread_id);
+        assert_eq!(thread.id, running.thread.id);
     }
 
     let stale_thread_id = Uuid::new_v4().to_string();
@@ -5960,7 +5963,7 @@ async fn thread_resume_rejects_mismatched_path_for_running_thread_id() -> Result
 
     let stale_resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
-            thread_id: thread_id.clone(),
+            thread_id: running.thread.id.clone(),
             path: Some(stale_path),
             ..Default::default()
         })
@@ -5976,11 +5979,7 @@ async fn thread_resume_rejects_mismatched_path_for_running_thread_id() -> Result
         stale_resume_err.error.message
     );
 
-    primary
-        .interrupt_turn_and_wait_for_aborted(thread_id, running_turn.id, DEFAULT_READ_TIMEOUT)
-        .await?;
-
-    Ok(())
+    running.interrupt().await
 }
 
 #[tokio::test]
@@ -6005,6 +6004,7 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
                     responses::ev_message_item_added("progress", ""),
                     responses::ev_assistant_message("progress", "Checking"),
                     responses::ev_message_item_added("msg-2", ""),
+                    responses::ev_output_text_delta("Still working"),
                 ]),
             },
             StreamingSseChunk {
@@ -6018,7 +6018,9 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
     ])
     .await;
     let codex_home = TempDir::new()?;
-    mock_responses_config(server.uri()).write(codex_home.path())?;
+    mock_responses_config(server.uri())
+        .enable_feature(Feature::OmitAppServerNotificationMedia)
+        .write(codex_home.path())?;
 
     let mut primary = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -6055,14 +6057,23 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
     .await??;
     primary.clear_message_buffer();
 
+    let image = UserInput::Image {
+        image: codex_app_server_protocol::ImageReference::File {
+            file_id: "file_123".to_string(),
+        },
+        detail: None,
+    };
     let running_turn_id = primary
         .send_turn_start_request(TurnStartParams {
             thread_id: thread.id.clone(),
             client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "keep running".to_string(),
-                text_elements: Vec::new(),
-            }],
+            input: vec![
+                UserInput::Text {
+                    text: "keep running".to_string(),
+                    text_elements: Vec::new(),
+                },
+                image.clone(),
+            ],
             ..Default::default()
         })
         .await?;
@@ -6089,7 +6100,33 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         assert_eq!(completed.turn_id, running_turn.id);
         live_items.push(completed.item);
     }
-    let summary_items = [live_items[0].clone(), live_items[2].clone()];
+    primary.clear_message_buffer();
+    let original_start: ItemStartedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_notification("item/started"),
+    )
+    .await??;
+    assert_eq!(original_start.item.id(), "msg-2");
+    let live_delta: AgentMessageDeltaNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_notification("item/agentMessage/delta"),
+    )
+    .await??;
+    assert_eq!(live_delta.delta, "Still working");
+    let mut in_progress_item = original_start.item;
+    let ThreadItemPayload::AgentMessage { text, .. } = &mut in_progress_item.payload else {
+        panic!("expected an agent message");
+    };
+    text.push_str(&live_delta.delta);
+    // Only notifications omit media. Resume history retains the original input.
+    let ThreadItemPayload::UserMessage { content, .. } = &mut live_items[0].payload else {
+        panic!("expected user message");
+    };
+    assert!(matches!(content.as_slice(), [UserInput::Text { .. }]));
+    content.push(image);
+    let summary_items = [live_items[0].clone(), in_progress_item.clone()];
+    let mut full_live_items = live_items.clone();
+    full_live_items.push(in_progress_item);
 
     let resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
@@ -6129,6 +6166,35 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         primary.read_stream_until_notification_message("thread/tokenUsage/updated"),
     )
     .await??;
+    primary.clear_message_buffer();
+
+    let replay_resume_id = primary
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread.id.clone(),
+            exclude_turns: true,
+            initial_turns_page: Some(ThreadResumeInitialTurnsPageParams {
+                limit: Some(1),
+                sort_direction: Some(SortDirection::Desc),
+                items_view: Some(TurnItemsView::NotLoaded),
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadResumeResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_response(replay_resume_id),
+    )
+    .await??;
+    let replayed_start: ItemStartedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_notification("item/started"),
+    )
+    .await??;
+    assert!(matches!(
+        replayed_start.item.payload,
+        ThreadItemPayload::AgentMessage { id, text, .. }
+            if id == "msg-2" && text == "Still working"
+    ));
 
     let metadata_resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
@@ -6151,15 +6217,10 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
     );
     assert!(metadata_resume.thread.turns.is_empty());
     assert!(metadata_resume.initial_turns_page.is_none());
-    assert!(
-        timeout(
-            Duration::from_millis(100),
-            primary.read_stream_until_notification_message("thread/tokenUsage/updated"),
-        )
-        .await
-        .is_err(),
-        "hot paginated resume should wait for a real token usage update"
-    );
+    // Hot paginated resume waits for a real token usage update.
+    primary
+        .assert_no_notification("thread/tokenUsage/updated", Duration::from_millis(100))
+        .await?;
 
     let history_db = codex_state::open_thread_history_db(
         &codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
@@ -6194,7 +6255,7 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         );
         let page_turn = &page.data[0];
         let expected = if page_turn.items_view == TurnItemsView::Full {
-            live_items.as_slice()
+            full_live_items.as_slice()
         } else {
             &summary_items
         };
@@ -6211,7 +6272,7 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
             let full_turn = resumed.thread.turns.last().expect("full active turn");
             assert_eq!(full_turn.id, running_turn.id);
             assert_eq!(full_turn.items_view, TurnItemsView::Full);
-            assert_eq!(full_turn.items, live_items);
+            assert_eq!(full_turn.items, full_live_items);
         }
     }
 
@@ -6297,37 +6358,7 @@ async fn thread_resume_can_skip_turns_when_thread_is_running() -> Result<()> {
         .build_initialized()
         .await?;
 
-    let start_id = primary
-        .send_thread_start_request_with_auto_env(ThreadStartParams {
-            model: Some("gpt-5.4".to_string()),
-            ..Default::default()
-        })
-        .await?;
-    let ThreadStartResponse { thread, .. } =
-        timeout(DEFAULT_READ_TIMEOUT, primary.read_response(start_id)).await??;
-
-    let turn_id = primary
-        .send_turn_start_request(TurnStartParams {
-            thread_id: thread.id.clone(),
-            client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "seed history".to_string(),
-                text_elements: Vec::new(),
-            }],
-            ..Default::default()
-        })
-        .await?;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_response_message(RequestId::Integer(turn_id)),
-    )
-    .await??;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/completed"),
-    )
-    .await??;
-
+    let thread = start_seeded_thread(&mut primary, /*cwd*/ None).await?;
     let resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: thread.id.clone(),
@@ -6377,36 +6408,7 @@ async fn thread_resume_replays_pending_command_execution_request_approval() -> R
         .build_initialized()
         .await?;
 
-    let start_id = primary
-        .send_thread_start_request_with_auto_env(ThreadStartParams {
-            model: Some("gpt-5.4".to_string()),
-            ..Default::default()
-        })
-        .await?;
-    let ThreadStartResponse { thread, .. } =
-        timeout(DEFAULT_READ_TIMEOUT, primary.read_response(start_id)).await??;
-
-    let seed_turn_id = primary
-        .send_turn_start_request(TurnStartParams {
-            thread_id: thread.id.clone(),
-            client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "seed history".to_string(),
-                text_elements: Vec::new(),
-            }],
-            ..Default::default()
-        })
-        .await?;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_response_message(RequestId::Integer(seed_turn_id)),
-    )
-    .await??;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/completed"),
-    )
-    .await??;
+    let thread = start_seeded_thread(&mut primary, /*cwd*/ None).await?;
     primary.clear_message_buffer();
 
     let running_turn_id = primary
@@ -6517,38 +6519,7 @@ async fn thread_resume_replays_pending_file_change_request_approval() -> Result<
         .build_initialized()
         .await?;
 
-    let start_id = primary
-        .send_thread_start_request_with_auto_env(ThreadStartParams {
-            model: Some("gpt-5.4".to_string()),
-            cwd: Some(workspace.to_string_lossy().into_owned()),
-            ..Default::default()
-        })
-        .await?;
-    let ThreadStartResponse { thread, .. } =
-        timeout(DEFAULT_READ_TIMEOUT, primary.read_response(start_id)).await??;
-
-    let seed_turn_id = primary
-        .send_turn_start_request(TurnStartParams {
-            thread_id: thread.id.clone(),
-            client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "seed history".to_string(),
-                text_elements: Vec::new(),
-            }],
-            cwd: Some(workspace.clone()),
-            ..Default::default()
-        })
-        .await?;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_response_message(RequestId::Integer(seed_turn_id)),
-    )
-    .await??;
-    timeout(
-        DEFAULT_READ_TIMEOUT,
-        primary.read_stream_until_notification_message("turn/completed"),
-    )
-    .await??;
+    let thread = start_seeded_thread(&mut primary, Some(&workspace)).await?;
     primary.clear_message_buffer();
 
     let running_turn_id = primary

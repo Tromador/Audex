@@ -1,6 +1,17 @@
 use super::*;
 
 impl ChatWidget {
+    pub(crate) fn set_awaiting_cloud_turn(&mut self, awaiting: bool) {
+        // Live activity changes the queue gate but cannot settle the saved
+        // items of a turn whose completion the attachment may have missed.
+        if !matches!(
+            self.pending_cloud_status,
+            Some(PendingCloudStatus::CheckingIdle(..))
+        ) {
+            self.pending_cloud_status = awaiting.then_some(PendingCloudStatus::AwaitingTurn);
+        }
+    }
+
     fn on_keyed_agent_message_delta(&mut self, key: (String, String), delta: String) {
         if self.transcript.replayed_cloud_text.is_some()
             && self.stream_controller.is_some()
@@ -14,6 +25,12 @@ impl ChatWidget {
         }
         self.transcript.active_streamed_agent_message = Some(key);
         self.on_agent_message_delta(delta);
+    }
+
+    /// Returns whether the retained transcript needs an authoritative snapshot.
+    pub(crate) fn apply_parked_notification(&mut self, notification: ServerNotification) -> bool {
+        self.handle_server_notification(notification, /*replay_kind*/ None);
+        std::mem::take(&mut self.transcript.missing_command_result)
     }
 
     pub(crate) fn handle_server_notification(
@@ -42,7 +59,7 @@ impl ChatWidget {
                 ServerNotification::TurnStarted(_) | ServerNotification::ItemStarted(_)
             )
         {
-            self.empty_state_animation.borrow_mut().dismiss();
+            self.dismiss_turn_welcome(replay_kind);
         }
         self.thread_usage.replaying_turn_completion = replay_kind.is_some();
         let from_replay = replay_kind.is_some();
@@ -101,7 +118,39 @@ impl ChatWidget {
             ServerNotification::ThreadSettingsUpdated(notification) => {
                 self.apply_thread_settings(notification, replay_kind);
             }
+            ServerNotification::ThreadStatusChanged(notification) => {
+                // Idle has no turn ID. Only retire activity restored from history;
+                // a newer live turn must finish through its own completion event.
+                if notification.status == codex_app_server_protocol::ThreadStatus::Idle
+                    && self.turn_lifecycle.agent_turn_running
+                    && self.turn_lifecycle.running_from_history
+                {
+                    self.turn_lifecycle.elapsed_at_idle = self
+                        .turn_lifecycle
+                        .last_turn_id
+                        .clone()
+                        .zip(self.bottom_pane.status_elapsed());
+                    self.reset_review_mode();
+                    self.turn_lifecycle.finish();
+                    self.update_task_running_state();
+                    self.request_redraw();
+                }
+            }
             ServerNotification::TurnStarted(notification) => {
+                // Recovery can intercept the previous completion while this start is buffered.
+                // Finish that reply before the turn reset clears its item key.
+                if self.transcript.replayed_cloud_text.is_some()
+                    && self
+                        .transcript
+                        .active_streamed_agent_message
+                        .as_ref()
+                        .is_some_and(|(turn, _)| *turn != notification.turn.id)
+                {
+                    self.flush_answer_stream_with_separator();
+                }
+                if replay_kind.is_none() {
+                    self.set_awaiting_cloud_turn(/*awaiting*/ false);
+                }
                 self.turn_lifecycle.has_turn_history = true;
                 if self
                     .bottom_pane
@@ -138,6 +187,11 @@ impl ChatWidget {
                 }
             }
             ServerNotification::TurnCompleted(notification) => {
+                if replay_kind.is_none()
+                    && !matches!(&self.pending_cloud_status, Some(PendingCloudStatus::CheckingIdle(turn_id, _)) if turn_id != &notification.turn.id)
+                {
+                    self.pending_cloud_status = None;
+                }
                 self.restore_realtime_transcripts_before_turn(&notification.turn.id);
                 self.handle_turn_completed_notification(notification, replay_kind);
             }
@@ -376,6 +430,14 @@ impl ChatWidget {
                     self.on_shutdown_complete();
                 }
             }
+            // Before we attach this call, a shared daemon can still be
+            // broadcasting the previous terminal's call on this thread.
+            ServerNotification::ThreadRealtimeStarted(_)
+            | ServerNotification::ThreadRealtimeTranscriptDelta(_)
+            | ServerNotification::ThreadRealtimeTranscriptDone(_)
+            | ServerNotification::ThreadRealtimeError(_)
+            | ServerNotification::ThreadRealtimeClosed(_)
+                if self.realtime_conversation.startup_abort.is_some() => {}
             ServerNotification::ThreadRealtimeStarted(_) => {
                 if !from_replay {
                     self.on_realtime_conversation_started();
@@ -407,7 +469,6 @@ impl ChatWidget {
             | ServerNotification::GatewayOAuthChanged(_)
             | ServerNotification::AccountRateLimitsUpdated(_)
             | ServerNotification::ThreadStarted(_)
-            | ServerNotification::ThreadStatusChanged(_)
             | ServerNotification::ThreadReadStateChanged(_)
             | ServerNotification::ThreadSectionChanged(_)
             | ServerNotification::ThreadReverted(_)
@@ -422,6 +483,7 @@ impl ChatWidget {
             | ServerNotification::CommandExecOutputDelta(_)
             | ServerNotification::ProcessOutputDelta(_)
             | ServerNotification::ProcessExited(_)
+            | ServerNotification::ThreadSampleTextDelta(_)
             | ServerNotification::McpServerEventStream(_)
             | ServerNotification::FileChangePatchUpdated(_)
             | ServerNotification::McpToolCallProgress(_)
@@ -487,6 +549,19 @@ impl ChatWidget {
         let mut recourse = self.safety_recourse.take_if(|_| live_turn);
         let was_replaying_turn_completion = self.thread_usage.replaying_turn_completion;
         self.thread_usage.replaying_turn_completion = replay_kind.is_some();
+        // A transport gap can omit item/completed for a command already on screen.
+        // Finish its existing row before processing the turn's final answer.
+        if replay_kind.is_none() && notification.turn.status != TurnStatus::InProgress {
+            for item in notification.turn.item_payloads() {
+                if let ThreadItemPayload::CommandExecution { id, status, .. } = item
+                    && *status != codex_app_server_protocol::CommandExecutionStatus::InProgress
+                    && self.running_commands.contains_key(id)
+                    && !self.interrupts.has_item_completion(id)
+                {
+                    self.on_command_execution_completed(item.clone());
+                }
+            }
+        }
         match notification.turn.status {
             TurnStatus::Completed => {
                 let last_agent_message = final_agent_message(
@@ -590,7 +665,7 @@ impl ChatWidget {
             && !self.has_misalignment_policy_violation()
         {
             // Interruption can restore queued input into the composer during finalization.
-            self.bottom_pane.append_question_drafts(&drafts);
+            self.restore_question_drafts(&drafts);
             self.refresh_pending_input_preview();
             self.request_redraw();
         }
@@ -607,7 +682,10 @@ impl ChatWidget {
     ) {
         self.restore_realtime_transcripts_before_turn(&notification.turn_id);
         match notification.item.payload {
-            ThreadItemPayload::UserMessage { content, .. } if replay_kind.is_none() => {
+            ThreadItemPayload::UserMessage {
+                content, client_id, ..
+            } if replay_kind.is_none() => {
+                self.hold_cloud_steer_retry(&notification.turn_id, client_id.as_deref());
                 self.note_realtime_user_item_started(&notification.turn_id, &content);
             }
             ThreadItemPayload::UserMessage { content, .. }
@@ -641,7 +719,16 @@ impl ChatWidget {
                 if self.transcript.active_streamed_agent_message.as_ref() != Some(&key)
                     && self.transcript.last_flushed_agent_message.as_ref() != Some(&key)
                 {
-                    self.on_keyed_agent_message_delta(key, text);
+                    // ItemStarted carries initial text, even when history already restored it.
+                    let prefix = self
+                        .transcript
+                        .unfinished_cloud_source(&key.0, &key.1)
+                        .unwrap_or_default();
+                    if let Some(suffix) = text.strip_prefix(prefix)
+                        && !suffix.is_empty()
+                    {
+                        self.on_keyed_agent_message_delta(key, suffix.to_owned());
+                    }
                 }
             }
             ThreadItemPayload::Reasoning {
@@ -663,6 +750,12 @@ impl ChatWidget {
                     self.on_reasoning_item_started(id);
                     self.replace_reasoning_parts(summary, content);
                 }
+            }
+            ThreadItemPayload::Sleep(item)
+                if !matches!(replay_kind, Some(ReplayKind::ResumeInitialMessages)) =>
+            {
+                self.turn_lifecycle.sleep_item_id = Some(item.id);
+                self.refresh_goal_status_indicator_for_time_tick();
             }
             ThreadItemPayload::ContextCompaction { id }
                 if !matches!(replay_kind, Some(ReplayKind::ResumeInitialMessages)) =>
@@ -758,6 +851,12 @@ impl ChatWidget {
         let was_finished =
             std::mem::replace(&mut self.transcript.recording_finished_cloud_text, true);
         match notification.item.payload {
+            ThreadItemPayload::Sleep(item)
+                if self.turn_lifecycle.sleep_item_id.as_ref() == Some(&item.id) =>
+            {
+                self.turn_lifecycle.sleep_item_id = None;
+                self.refresh_goal_status_indicator_for_time_tick();
+            }
             item @ ThreadItemPayload::CommandExecution { .. } => {
                 self.on_command_execution_completed(item)
             }
@@ -788,7 +887,7 @@ pub(crate) fn final_agent_message(
     })
 }
 
-pub(crate) fn needs_agent_message(
+fn needs_agent_message(
     last: Option<&(String, String)>,
     turn: &str,
     item: &ThreadItemPayload,

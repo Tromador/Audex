@@ -478,7 +478,10 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(commands, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            assert_eq!(
+                commands,
+                expected.into_iter().map(str::to_owned).collect::<Vec<_>>()
+            );
             assert!(ops.try_recv().is_err());
         }
         let (mut chat, _, mut events, mut ops) =

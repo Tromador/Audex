@@ -1,9 +1,7 @@
-//! Composer and side-conversation focus shortcuts. Thread selection replaces the widget
-//! immediately, but Park and Finish transfer transcript views through the app event queue.
+//! Composer and side-conversation focus shortcuts.
 
 use super::sidebar::PaneFocus;
 use super::sidebar::SidebarContent;
-use super::sidebar_close::Action::CloseTab;
 use super::*;
 use crate::activation_key_guard::ActivationKeySuppression;
 use crate::sidebar_chooser::Discovery;
@@ -53,14 +51,15 @@ impl App {
         self.zoomed_thread = None;
         let parent = self.current_displayed_thread_id();
         let sidebar_parent = self.sidebar_parent();
-        let pane = self.sidebars.entry(sidebar_parent).or_default();
+        let pane = self.threads.sidebars.entry(sidebar_parent).or_default();
         pane.closing_chats.retain(|_, task| !task.is_finished());
         pane.show(SidebarContent::Chooser, PaneFocus::Sidebar);
         if pane.creation.is_none()
             && let Some(parent) = parent
         {
-            if self.primary_thread_id == Some(parent) {
-                pane.sync_agent_rows(&self.agent_navigation);
+            let view = self.thread_views.current();
+            if view.root_thread_id() == Some(parent) {
+                pane.sync_agent_rows(self.threads.agents.get(view.task_root));
                 if pane.agents.rows.iter().any(|agent| !agent.selectable) {
                     self.refresh_agent_picker_threads(server, parent);
                 }
@@ -73,13 +72,34 @@ impl App {
     }
 
     pub(super) fn refresh_saved_chats(&mut self, server: &AppServerSession, parent: ThreadId) {
-        let pane = self.sidebar_mut();
-        if pane.discovery.request().is_some() || !server.can_list_saved_side_chats(parent) {
+        self.discover_saved_chats(server, parent, /*cycle*/ false);
+    }
+
+    pub(super) fn discover_saved_chats(
+        &mut self,
+        server: &AppServerSession,
+        parent: ThreadId,
+        cycle: bool,
+    ) {
+        if !server.can_list_saved_side_chats(parent) {
+            return;
+        }
+        let pane = self.threads.sidebars.entry(Some(parent)).or_default();
+        if let Discovery::Loading {
+            backend_id,
+            cycle: pending,
+            ..
+        } = &mut pane.discovery
+            && *backend_id == server.backend_id()
+        {
+            *pending |= cycle;
             return;
         }
         let request = uuid::Uuid::new_v4();
         pane.set_discovery(Discovery::Loading {
             request,
+            backend_id: server.backend_id(),
+            cycle,
             started: Instant::now(),
             retry: matches!(pane.discovery, Discovery::Failed(_)),
         });
@@ -159,8 +179,9 @@ impl App {
         tab: SidebarTab,
     ) -> Result<()> {
         match tab {
-            SidebarTab::Chat(id) => sidebar_close::request(self, tui, server, id, CloseTab).await,
+            SidebarTab::Chat(id) => sidebar_close::request(self, tui, server, id).await,
             SidebarTab::Document(_) | SidebarTab::Subagents => {
+                let closing_focus = self.focused_pane();
                 if tab == SidebarTab::Subagents
                     && let Some((parent, agent)) = self.docked_agent()
                     && self.current_displayed_thread_id() == Some(agent)
@@ -169,29 +190,38 @@ impl App {
                     if self.current_displayed_thread_id() != Some(parent) {
                         return Ok(());
                     }
-                    self.focus_returned_parent_composer(parent).await?;
+                    if self.has_sidebar_link_history() {
+                        self.surface_pending_inactive_thread_interactive_requests()
+                            .await?;
+                    } else {
+                        self.focus_returned_parent_composer(parent).await?;
+                    }
                 }
-                if tab == SidebarTab::Subagents
-                    && let Some(agent) = self.sidebar().and_then(|pane| pane.agents.detail)
-                {
-                    self.side_companions.remove(&agent);
-                }
-                let pane = self.sidebar_mut();
                 let active = match tab {
                     SidebarTab::Document(id) => {
+                        let pane = self.sidebar_mut();
                         let active = pane.visible_content() == Some(SidebarContent::Document(id));
                         pane.remove_document(id);
                         active
                     }
-                    SidebarTab::Subagents => pane.close_agents(),
+                    SidebarTab::Subagents => self.close_sidebar_agent(),
                     SidebarTab::Chat(_) => unreachable!(),
                 };
-                if active {
+                if active
+                    && !self
+                        .return_from_sidebar_link(tui, server, closing_focus)
+                        .await?
+                {
+                    let pane = self.sidebar_mut();
                     if let Some(previous) = pane.recent_tab(/*excluding*/ None) {
                         self.zoomed_thread = None;
                         self.sidebar_mut()
                             .show(SidebarContent::Chooser, PaneFocus::Sidebar);
                         self.activate_sidebar_tab(tui, server, previous).await?;
+                    } else if pane.visible_content().is_none() {
+                        // Closing the last Diff tab dismisses the pane.
+                        self.zoomed_thread = None;
+                        self.focus_current_parent_view(tui);
                     } else {
                         self.open_sidebar_tabs(tui, server).await?;
                     }
@@ -257,21 +287,22 @@ impl App {
         } else {
             None
         };
-        let document_shortcut = document.is_some_and(|id| {
-            self.sidebar()
-                .and_then(|pane| pane.documents.get(&id))
-                .is_some_and(|doc| doc.allows_tab_shortcut(key, &self.keymap))
-        });
+        let doc = document.and_then(|id| self.sidebar()?.documents.get(&id));
+        let document_shortcut = doc.is_some_and(|doc| doc.allows_tab_shortcut(key, &self.keymap));
         let close = if let Some(id) = document {
             (bindings.close_sidebar_tab.is_pressed(key)
-                || (document_shortcut && crate::key_hint::plain(KeyCode::Esc).is_press(key)))
+                || (document_shortcut
+                    && (crate::key_hint::plain(KeyCode::Esc).is_press(key)
+                        || (doc.is_some_and(sidebar_document::Document::is_diff)
+                            && self.keymap.pager.close.is_pressed(key)))))
             .then_some(SidebarTab::Document(id))
         } else if bindings.close_sidebar_tab.is_pressed(key) {
             self.current_displayed_thread_id().and_then(|id| {
                 if self.docked_agent().is_some_and(|(_, agent)| id == agent) {
                     Some(SidebarTab::Subagents)
                 } else {
-                    self.side_threads
+                    self.threads
+                        .side_threads
                         .contains_key(&id)
                         .then_some(SidebarTab::Chat(id))
                 }
@@ -368,6 +399,8 @@ impl App {
             self.step_sidebar_tab(tui, app_server, step).await
         } else if tabs {
             self.open_sidebar_tabs(tui, app_server).await
+        } else if sidebar && self.sidebar_is_hidden() {
+            self.restore_sidebar(tui, app_server).await
         } else if resize {
             self.begin_pane_resize(tui)
         } else if let Some(percent) = focused_percent {
@@ -419,8 +452,12 @@ impl App {
         {
             let result = self.select_agent_thread(tui, app_server, child).await;
             if result.is_ok() && self.current_displayed_thread_id() == Some(child) {
-                // The outgoing parent's view is still here until Park runs.
-                self.focus_current_parent_view(tui);
+                if let Some(pane) = self.threads.sidebars.get_mut(&previous_thread) {
+                    pane.agents.pending_link = None;
+                }
+                if let Some(parent) = previous_thread {
+                    self.focus_parent_after_switch(parent);
+                }
             }
             result
         } else if sidebar && child.is_none() {
@@ -473,21 +510,30 @@ impl App {
     }
 
     pub(super) fn focus_current_parent_view(&mut self, tui: &mut tui::Tui) {
-        if let Some(pane) = self.sidebars.get_mut(&self.sidebar_parent()) {
+        if let Some(pane) = self.threads.sidebars.get_mut(&self.sidebar_parent()) {
             pane.agents.pending_link = None;
         }
         self.cancel_transcript_browsing(tui);
-        clear_transcript_interaction(&mut self.transcript_view, &self.transcript_cells);
+        let current = self.thread_views.current_mut();
+        clear_transcript_interaction(&mut current.transcript_view, &current.transcript_cells);
+        self.cancel_pending_key_chord();
+    }
+
+    fn focus_parent_after_switch(&mut self, parent: ThreadId) {
+        if let Some(thread) = self.view_for_thread_mut(parent) {
+            thread.cancel_browsing(/*overlay*/ None);
+            let view = thread
+                .before_replay
+                .as_mut()
+                .unwrap_or(&mut thread.transcript_view);
+            view.set_highlight(/*index*/ None);
+            clear_transcript_interaction(view, &thread.transcript_cells);
+        }
         self.cancel_pending_key_chord();
     }
 
     pub(super) async fn focus_returned_parent_composer(&mut self, parent: ThreadId) -> Result<()> {
-        // Finish will restore this view. The live transcript still belongs to the child.
-        if let Some(companion) = self.side_companions.get_mut(&parent) {
-            companion.view.set_highlight(/*index*/ None);
-            clear_transcript_interaction(&mut companion.view, &companion.cells);
-        }
-        self.cancel_pending_key_chord();
+        self.focus_parent_after_switch(parent);
         self.surface_pending_inactive_thread_interactive_requests()
             .await
     }

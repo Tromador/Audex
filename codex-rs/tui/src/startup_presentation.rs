@@ -39,6 +39,7 @@ pub(super) async fn load(
     loader_overrides: LoaderOverrides,
     cli_kv_overrides: Vec<(String, TomlValue)>,
     config_cwd: Option<AbsolutePathBuf>,
+    motion_ready: impl std::future::Future<Output = std::io::Result<crate::motion::MotionMode>>,
 ) -> io::Result<StartupPresentation> {
     let bootstrap_config = load_config_toml_with_layer_stack(
         codex_home,
@@ -54,6 +55,7 @@ pub(super) async fn load(
     let local_settings = crate::local_settings::LocalSettings::from_bootstrap(
         &bootstrap_config,
         AbsolutePathBuf::from_absolute_path(codex_home)?,
+        motion_ready.await?,
     )
     .map_err(io::Error::other)?;
     let settings = &local_settings.tui;
@@ -73,6 +75,7 @@ pub(super) async fn load(
         .is_none_or(|items| !items.is_empty());
     let keymap = RuntimeKeymap::from_config(&settings.keymap).map_err(io::Error::other)?;
     let disable_paste_burst = settings.disable_paste_burst.unwrap_or(false);
+    let max_conversation_width = settings.max_conversation_width;
     let welcome_motion = crate::motion::MotionMode::from_animations_enabled(
         settings.animations && settings.effects.welcome,
     );
@@ -87,6 +90,7 @@ pub(super) async fn load(
             welcome_motion,
             keymap,
             disable_paste_burst,
+            max_conversation_width,
         },
     })
 }

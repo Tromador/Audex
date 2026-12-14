@@ -231,7 +231,7 @@ pub(crate) fn tool_specs() -> Vec<DynamicToolSpec> {
         ("audit_cancel", "Cancel an audit or one selected reviewer. Partial output and earlier attempts remain readable.", json!({"runId":run,"reviewer":{"type":"string"}}), vec!["runId"]),
         ("audit_read", READ_GUIDANCE, json!({"runId":run,"view":{"enum":["reviewers","findings","finding","output","diagnostics","report"]},"reviewer":{"type":"string"},"attempt":{"type":"integer","minimum":1},"number":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}), vec!["runId"]),
     ].into_iter().map(|(name, description, properties, required)| DynamicToolSpec::Function(DynamicToolFunctionSpec {
-        name: name.into(), description: description.into(), input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}), defer_loading: false,
+        name: name.into(), description: description.into(), input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}), output_schema: None, defer_loading: false,
     })).collect()
 }
 

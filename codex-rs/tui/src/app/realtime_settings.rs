@@ -91,18 +91,7 @@ impl App {
                 .add_error_message(format!("Failed to save audio setting: {error}"));
             return;
         }
-        match crate::legacy_core::config::load_config_toml_with_layer_stack(
-            self.local_settings.codex_home.as_path(),
-            /*cwd*/ None,
-            self.cli_kv_overrides.clone(),
-            codex_config::ConfigLoadOptions {
-                loader_overrides: self.loader_overrides.clone(),
-                cloud_config_bundle: self.cloud_config_bundle.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        {
+        match self.load_local_config(/*cwd*/ None).await {
             Ok(config) => {
                 self.config.config_layer_stack = self
                     .config
@@ -137,7 +126,7 @@ impl App {
 
     pub(super) fn list_realtime_devices(&self, kind: AudioDeviceKind) {
         let tx = self.app_event_tx.clone();
-        let origin = self.active_thread_id;
+        let origin = self.active_thread_id();
         tokio::spawn(async move {
             let result = async {
                 let package = codex_install_context::InstallContext::current()
@@ -175,7 +164,7 @@ impl App {
 
     pub(super) fn load_realtime_voices(&mut self, app_server: &mut AppServerSession) {
         self.voice_settings_pending = true;
-        let origin = self.active_thread_id;
+        let origin = self.active_thread_id();
         let handle = app_server.request_handle();
         let request = ClientRequest::AccountVoiceSettingsRead {
             request_id: app_server.next_request_id(),
@@ -194,7 +183,7 @@ impl App {
         voice: AccountVoiceOption,
     ) {
         self.voice_settings_pending = true;
-        let origin = self.active_thread_id;
+        let origin = self.active_thread_id();
         let handle = app_server.request_handle();
         let request = ClientRequest::AccountVoiceSettingsWrite {
             request_id: app_server.next_request_id(),

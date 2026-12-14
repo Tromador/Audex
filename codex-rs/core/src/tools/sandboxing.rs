@@ -6,6 +6,7 @@
 
 use crate::sandboxing::ExecOptions;
 use crate::sandboxing::SandboxPermissions;
+use crate::session::command_approval::CommandApproval;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnEnvironment;
@@ -52,6 +53,10 @@ pub(crate) struct ApprovalStore {
 }
 
 impl ApprovalStore {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn get<K>(&self, key: &K) -> Option<ReviewDecision>
     where
         K: Serialize,
@@ -397,6 +402,10 @@ pub(crate) enum ToolError {
 }
 
 pub(crate) trait ToolRuntime<Req, Out>: Approvable<Req> + Sandboxable {
+    fn command_approval(&mut self) -> Option<&mut CommandApproval> {
+        None
+    }
+
     fn turn_environment<'a>(&self, req: &'a Req) -> &'a TurnEnvironment;
 
     fn uses_executor_managed_process_sandbox(&self, _req: &Req) -> bool {
@@ -551,6 +560,7 @@ impl<'a> SandboxAttempt<'a> {
             effective_permission_profile(self.exec_server_permissions, additional_permissions);
         let request = SandboxExecRequest {
             native_program: None,
+            attached_fds: Vec::new(),
             command: argv,
             cwd,
             env,

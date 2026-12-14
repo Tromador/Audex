@@ -6,6 +6,7 @@ use crate::app::owned_transcript::tests::attach_thread;
 use crate::app::test_support::enable_side_retention;
 use crate::app::test_support::side_frame;
 use crate::app::tests::make_test_app_with_channels;
+use crate::clipboard_copy::worker::PasteSource;
 use crate::history_cell::AgentMarkdownCell;
 use crate::keymap::KeymapContext;
 use codex_config::types::KeybindingSpec;
@@ -15,6 +16,64 @@ use pretty_assertions::assert_eq;
 use ratatui::layout::Size;
 use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
+
+#[tokio::test]
+async fn sidebar_links_restore_hidden_and_unfocused_tabs_until_a_manual_switch() -> Result<()> {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    enable_side_retention(&mut app)?;
+    app.local_settings.tui.animations = false;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let parent = server.start_thread(&app.config).await?.session.thread_id;
+    attach_thread(&mut app, parent);
+    let state = |app: &App| (app.visible_sidebar_tab(), app.panel_focus());
+    let guide = app.open_preview(&mut tui, &mut server, "guide.md").await?;
+    app.hide_sidebar(&mut tui, &mut server).await?;
+    let notes = app.open_preview(&mut tui, &mut server, "notes.md").await?;
+    let image = app
+        .open_preview(&mut tui, &mut server, "figure.png")
+        .await?;
+    // Closing a background tab leaves the current reader and its return path intact.
+    app.close_sidebar_tab(&mut tui, &mut server, notes).await?;
+    assert_eq!(app.visible_sidebar_tab(), Some(image));
+    app.close_sidebar_tab(&mut tui, &mut server, image).await?;
+    assert_eq!(
+        app.sidebar()
+            .unwrap()
+            .hidden_content()
+            .and_then(SidebarContent::tab),
+        Some(guide)
+    );
+
+    app.restore_sidebar(&mut tui, &mut server).await?;
+    app.focus_workspace_composer(&mut tui);
+    let notes = app.open_preview(&mut tui, &mut server, "notes.md").await?;
+    let image = app
+        .open_preview(&mut tui, &mut server, "figure.png")
+        .await?;
+    app.close_sidebar_tab(&mut tui, &mut server, image).await?;
+    assert_eq!(state(&app), (Some(notes), Some(PaneFocus::Sidebar)));
+    app.close_sidebar_tab(&mut tui, &mut server, notes).await?;
+    assert_eq!(state(&app), (Some(guide), Some(PaneFocus::Main)));
+
+    let notes = app.open_preview(&mut tui, &mut server, "notes.md").await?;
+    app.activate_sidebar_tab(&mut tui, &mut server, guide)
+        .await?;
+    app.activate_sidebar_tab(&mut tui, &mut server, notes)
+        .await?;
+    app.close_sidebar_tab(&mut tui, &mut server, notes).await?;
+    assert_eq!(state(&app), (Some(guide), Some(PaneFocus::Sidebar)));
+    app.zoomed_thread = Some(parent);
+    let notes = app.open_preview(&mut tui, &mut server, "notes.md").await?;
+    app.focus_workspace_composer(&mut tui);
+    app.close_sidebar_tab(&mut tui, &mut server, notes).await?;
+    let split = side_frame(&mut app, &mut tui, Size::new(140, 20))?;
+    assert!(split.contains("guide.md"), "{split}");
+    assert_eq!(app.panel_focus(), Some(PaneFocus::Main));
+    server.shutdown().await?;
+    Ok(())
+}
 
 #[test]
 fn focused_markdown_link_opens_read_only_preview_only_with_workspace() -> Result<()> {
@@ -322,7 +381,6 @@ async fn document_preview_scenario() -> Result<()> {
         Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(copy))).await?,
         AppRunControl::Continue
     ));
-    assert!(tui.clipboard.is_busy());
     let pane = app.sidebar_mut();
     let document = match pane.visible_content().unwrap() {
         sidebar::SidebarContent::Document(id) => id,
@@ -339,16 +397,7 @@ async fn document_preview_scenario() -> Result<()> {
         sidebar::SidebarContent::Document(document),
         sidebar::PaneFocus::Main,
     );
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if tui.clipboard.poll().is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("active copy completes");
+    tui.clipboard.poll();
     tui.clipboard.advance(tui.frame_requester());
     assert!(tui.clipboard.is_busy(), "visible preview publishes PRIMARY");
     let pane = app.sidebar_mut();
@@ -363,18 +412,12 @@ async fn document_preview_scenario() -> Result<()> {
         sidebar::SidebarContent::Chooser,
         sidebar::PaneFocus::Sidebar,
     );
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while tui.clipboard.is_busy() {
-            tui.clipboard.poll();
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("PRIMARY publication completes");
+    tui.clipboard.poll();
     tui.clipboard.advance(tui.frame_requester());
-    assert!(
-        !tui.clipboard.is_busy(),
-        "hidden preview must not publish PRIMARY"
+    assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), "Mi");
+    assert_eq!(
+        tui.clipboard.copied_text(PasteSource::Primary),
+        "visible preview"
     );
     app.sidebar_mut().show(
         sidebar::SidebarContent::Document(document),
@@ -387,7 +430,8 @@ async fn document_preview_scenario() -> Result<()> {
         TuiEvent::Key(KeyCode::Char('q').into()),
     ))
     .await?;
-    assert!(app.transcript_view.begin_select_mode(&app.transcript_cells));
+    let view = app.thread_views.current_mut();
+    assert!(view.begin_transcript_selection());
     for key in [
         KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
         KeyCode::End.into(),
@@ -501,7 +545,7 @@ async fn document_preview_scenario() -> Result<()> {
         dir.path().join("main.rs"),
         "// first\r\n// second\r\nlet value = 3;\r\n",
     )?;
-    for location in [None, Some(SourceLocation { line: 3, column: 5 })] {
+    for location in [None, Some(SourceLocation::single(/*line*/ 3, Some(5)))] {
         app.open_document(
             &mut tui,
             &mut server,
@@ -569,6 +613,25 @@ async fn document_preview_scenario() -> Result<()> {
         .reader()
         .unwrap();
     assert!(view.begin_select_mode(cells));
+    let range = crate::markdown_render::sidebar_file_link("./main.rs#L1-L2").unwrap();
+    app.open_document(&mut tui, &mut server, parent, range)
+        .await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
+    assert_eq!(app.sidebar().unwrap().documents.len(), 2);
+    let doc = app.sidebar_mut().documents.get_mut(&id).unwrap();
+    assert!(!doc.reader().unwrap().0.has_active_interaction());
+    let lines = |doc: &Document| match &doc.state {
+        State::Ready {
+            target: Some(target),
+            ..
+        } => target.first_line..=target.last_line,
+        _ => panic!("expected highlighted source"),
+    };
+    assert_eq!(lines(doc), 1..=2);
+    doc.loaded(Ok(DocumentContent::Text("shorter".into())));
+    assert_eq!(lines(doc), 1..=1);
+    let (view, cells) = doc.reader().unwrap();
+    assert!(view.begin_select_mode(cells));
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
         .await?;
     let State::Ready { view, target, .. } = &app.sidebar().unwrap().documents[&id].state else {
@@ -581,6 +644,13 @@ async fn document_preview_scenario() -> Result<()> {
         Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
             .await?;
         assert_eq!(app.sidebar().unwrap().documents.len(), remaining);
+        if remaining == 2 {
+            let doc = app.sidebar_mut().documents.get_mut(&id).unwrap();
+            doc.loaded(Ok(DocumentContent::Text(String::new())));
+            doc.loaded(Err(eyre!("temporary read failure")));
+            doc.loaded(Ok(DocumentContent::Text("changed again\nsecond".into())));
+            assert!(matches!(&doc.state, State::Ready { target: None, .. }));
+        }
     }
     app.chat_widget
         .set_pet_image_support_for_tests(crate::pets::PetImageSupport::Unsupported(
@@ -667,21 +737,29 @@ size 123
     app.sidebar_mut().remove_document(pointer_id);
 
     let child = ThreadId::new();
-    app.side_threads.insert(child, SideThreadState::new(parent));
-    let (stream, display) = app.chat_widget.take_side_display(/*width*/ 120);
+    app.threads
+        .side_threads
+        .insert(child, SideThreadState::new(parent));
     assert!(app.transcript_view.document_links);
-    Box::pin(app.handle_event(
+    let init = app.chatwidget_init_for_forked_or_resumed_thread(
         &mut tui,
-        &mut server,
-        AppEvent::ParkSideCompanion {
-            pair: child,
-            thread_id: parent,
-            stream,
-            display,
-        },
-    ))
-    .await?;
-    assert!(!app.side_companions[&parent].view.document_links);
+        app.config.clone(),
+        /*initial_user_message*/ None,
+    );
+    app.install_thread_widget(
+        child,
+        init,
+        /*session*/ None,
+        app.task_root,
+        /*retain_previous*/ true,
+    );
+    assert!(
+        !app.view_for_thread(parent)
+            .unwrap()
+            .transcript_view
+            .document_links
+    );
+    app.select_loaded_view(app.thread_view_key(parent));
     for directory in ["featureA", "featureB"] {
         std::fs::create_dir_all(dir.path().join(directory).join("shared"))?;
         std::fs::write(
@@ -861,6 +939,28 @@ size 123
         }
     }
     assert!(app.sidebar().unwrap().visible_content() == document);
+
+    // Repeat the pointer round trip with the default workspace shortcut.
+    app.local_settings.tui.keymap = Default::default();
+    enable_side_retention(&mut app)?;
+    let leader = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let toggle = KeyEvent::from(KeyCode::Char('s'));
+    for key in [leader, toggle, leader] {
+        Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key))).await?;
+    }
+    tokio::time::pause();
+    tokio::time::advance(crate::keymap::CHORD_REVEAL_DELAY).await;
+    side_frame(&mut app, &mut tui, Size::new(size.width, /*height*/ 30))?;
+    let hud = tui.shortcut_hud_area.expect("workspace shortcuts");
+    let guide = (hud.y..hud.bottom())
+        .map(|row| visible_sidebar_row(&tui, hud, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!("restore_hidden_sidebar_guide", guide);
+    tokio::time::resume();
+    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(toggle))).await?;
+    assert!(app.sidebar().unwrap().visible_content() == document);
+    assert!(side_frame(&mut app, &mut tui, size)?.contains("Updated ending."));
     server.shutdown().await?;
     Ok(())
 }
@@ -872,6 +972,86 @@ fn visible_sidebar_row(tui: &crate::tui::Tui, sidebar: Rect, row: u16) -> String
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+#[test]
+fn closing_a_preview_waits_for_image_decoding() -> Result<()> {
+    let path = PathUri::parse("file:///preview.jpg")?;
+    let bytes = std::fs::read(codex_utils_cargo_bin::find_resource!(
+        "tests/fixtures/progressive-squares.jpg"
+    )?)?;
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(/*val*/ 1)
+        .build()?
+        .block_on(async {
+            // Occupy the only blocking worker so the decode cannot finish before the tab closes.
+            let (release, wait) = oneshot::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let (close, canceled) = oneshot::channel();
+            let mut load = std::pin::pin!(load_model_document(
+                std::future::ready(Ok(bytes)),
+                canceled,
+                &path,
+                /*location*/ None,
+            ));
+            assert!(futures::poll!(&mut load).is_pending());
+            drop(close);
+            assert!(futures::poll!(&mut load).is_pending());
+            release.send(()).unwrap();
+            worker.await??;
+            assert!(matches!(load.await?, DocumentContent::Image(_)));
+            Ok(())
+        })
+}
+
+#[tokio::test]
+async fn binary_preview_notice_depends_on_contents() -> Result<()> {
+    // Empty ZIP end-of-central-directory record with a one-byte, non-UTF-8 comment.
+    let mut zip = b"PK\x05\x06".to_vec();
+    zip.extend([0; 16]);
+    zip.extend([1, 0, 0xff]);
+    let mut previews = Vec::new();
+    for (name, bytes) in [
+        ("example.zip", zip.as_slice()),
+        ("copy.txt", zip.as_slice()),
+        ("text.zip", b"Readable text"),
+        // This MP4 file-type box is valid UTF-8 but contains control characters.
+        ("capture.mp4", b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom"),
+    ] {
+        let path = PathUri::parse(&format!("file:///archive/{name}"))?;
+        let preview = match decode_document(bytes.to_vec(), &path, /*location*/ None).await {
+            Ok(DocumentContent::Text(text)) => format!("{name}\n{text}"),
+            Ok(DocumentContent::Image(_)) => panic!("unexpected image preview for {name}"),
+            Err(error) => {
+                ratatui::text::Text::from(open_error::lines(&path, &error, /*width*/ 24))
+                    .to_string()
+            }
+        };
+        previews.push(preview);
+    }
+    insta::assert_snapshot!(previews.join("\n---\n"), @"
+    No preview available for
+    this file
+
+    example.zip
+    in /archive/
+    ---
+    No preview available for
+    this file
+
+    copy.txt
+    in /archive/
+    ---
+    text.zip
+    Readable text
+    ---
+    No preview available for
+    this file
+
+    capture.mp4
+    in /archive/
+    ");
+    Ok(())
 }
 
 #[test]
@@ -902,10 +1082,112 @@ fn preview_error_keeps_the_filename_visible_in_a_narrow_pane() -> Result<()> {
     link was added.
     ");
 
+    insta::assert_snapshot!(message("fs/readFile", "file is too large to read: limit is 999 bytes"), @"
+    File too large to preview
+
+    2026-09-11-tmux-attach-freeze.md
+    in /archive/worktrees/docs/
+
+    file is too large to read: limit is
+    999 bytes
+    ");
+    let windows_path = PathUri::parse("file:///C:/archive/report.zip")?;
+    let unavailable = crate::app_server_session::fs::PreviewUnavailable::Windows.into();
+    insta::assert_snapshot!(
+        ratatui::text::Text::from(open_error::lines(&windows_path, &unavailable, /*width*/ 38)),
+        @r"
+    Preview unavailable on Windows
+
+    report.zip
+    in C:\archive\
+    "
+    );
     let denied = message("fs/readFile", "Permission denied (os error 13)");
     assert_eq!(denied.lines().next(), Some("Permission denied"));
     let thread_error = message("thread/read", "No such file or directory (os error 2)");
     assert_eq!(thread_error.lines().next(), Some("Could not open file"));
     assert!(message("fs/readFile", "Storage offline").ends_with("Storage offline"));
     Ok(())
+}
+
+#[test]
+fn file_ranges_clamp_to_source_and_keep_grapheme_offsets() {
+    let source = "abc\r\ne\u{301}x\r\nlast";
+    for (dest, expected) in [
+        ("f.rs:2:2-99:8", (2..=3, 4, true)),
+        ("f.rs#L99-L101", (3..=3, 9, false)),
+    ] {
+        let location = crate::markdown_render::sidebar_file_link(dest)
+            .unwrap()
+            .location
+            .unwrap();
+        let target = source_target(source, &[0, 4, 9], location).unwrap();
+        let lines = target.first_line..=target.last_line;
+        assert_eq!((lines, target.offset, target.mark_column), expected);
+        assert_eq!(source_target("", &[], location), None);
+    }
+}
+
+fn range_buffers(width: u16, bg: Option<(u8, u8, u8)>) -> [ratatui::buffer::Buffer; 2] {
+    use crate::terminal_palette::DefaultColors;
+    let cells: [Arc<dyn HistoryCell>; 1] = [Arc::new(FileCell {
+        source: "before\nlet answer = 42;\n\nlast\nafter".into(),
+        language: Some("rs".into()),
+    })];
+    let target = DocumentTarget {
+        first_line: 2,
+        last_line: 4,
+        offset: 7,
+        mark_column: false,
+    };
+    let area = Rect::new(/*x*/ 0, /*y*/ 0, width, /*height*/ 8);
+    let starts = [0, 7, 24, 25, 30];
+    let colors = bg.map(|bg| DefaultColors { fg: None, bg });
+    crate::terminal_palette::with_test_palette(colors, || {
+        [None, Some(target)].map(|location| {
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            TranscriptView::default().render_document(area, &mut buf, &cells, &starts, location);
+            buf
+        })
+    })
+}
+
+#[test]
+fn file_ranges_highlight_wrapped_rows_and_blank_lines() {
+    let frames = [10, 52].map(|width| {
+        let [plain, painted] = range_buffers(width, /*bg*/ None);
+        let mut frame = vec![format!("width {width}")];
+        for y in 0..painted.area.height {
+            let text: String = (0..width).map(|x| painted[(x, y)].symbol()).collect();
+            let tinted = painted[(width - 1, y)].bg != plain[(width - 1, y)].bg;
+            if tinted || !text.trim().is_empty() {
+                let mark = if tinted { "+" } else { "." };
+                frame.push(format!("{mark} {text}").trim_end().to_owned());
+            }
+        }
+        frame.join("\n")
+    });
+    insta::assert_snapshot!(frames.join("\n\n"));
+}
+
+#[test]
+fn file_ranges_keep_syntax_foregrounds_on_light_dark_and_unknown_backgrounds() {
+    use ratatui::style::Color;
+    for bg in [Some((20, 20, 20)), Some((246, 246, 246)), None] {
+        let [plain, painted] = range_buffers(/*width*/ 32, bg);
+        let tint = painted[(0, 1)].bg;
+        assert_ne!(tint, plain[(0, 1)].bg);
+        for x in 0..painted.area.width {
+            let cell = &painted[(x, 1)];
+            let fg = plain[(x, 1)].fg;
+            if fg == Color::Reset && bg.is_none() {
+                assert_ne!(cell.fg, Color::Reset);
+            } else {
+                assert_eq!(cell.fg, fg);
+            }
+            assert!(!cell.modifier.contains(Modifier::REVERSED));
+            assert_eq!(cell.bg, tint);
+            assert_eq!(painted[(x, 0)], plain[(x, 0)]);
+        }
+    }
 }

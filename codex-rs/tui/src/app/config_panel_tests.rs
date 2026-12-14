@@ -8,7 +8,6 @@ use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
 use crate::chatwidget::tests::render_bottom_popup;
 use crate::config_panel::ConfigEditor;
 use crate::config_panel::ConfigEditorHandoff;
-use crate::local_settings::LocalSettings;
 use codex_protocol::config_types::TrustLevel;
 use pretty_assertions::assert_eq;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -74,13 +73,28 @@ async fn reasoning_summary_saves_explicit_auto_for_new_chats() -> Result<()> {
         Some((server.backend_id(), Some(ReasoningSummary::Auto)))
     );
 
-    std::fs::write(&path, "model_reasoning_summary = 'detailed'\n")?;
+    std::fs::write(&path, "model_reasoning_summary = 'concise'\n")?;
+    app.config = app
+        .rebuild_config_for_cwd(app.config.cwd.to_path_buf())
+        .await?;
+    std::fs::write(
+        &path,
+        "default_permissions = 'server-only'\nmodel_reasoning_summary = 'detailed'\n",
+    )?;
     app.update_reasoning_summary(&server, Some(ReasoningSummary::Concise))
         .await;
     assert_eq!(
         app.chat_widget.config_panel_reasoning_summary,
         Some((server.backend_id(), Some(ReasoningSummary::Detailed)))
     );
+    let panel = render_bottom_popup(&app.chat_widget, /*width*/ 100);
+    insta::assert_snapshot!(panel.lines().find(|line| line.contains("Saved")).unwrap().trim(),
+        @"Saved · overridden by config or launch setting");
+    app.update_reasoning_summary(&server, Some(ReasoningSummary::Detailed))
+        .await;
+    let panel = render_bottom_popup(&app.chat_widget, /*width*/ 100);
+    insta::assert_snapshot!(panel.lines().find(|line| line.contains("Saved")).unwrap().trim(),
+        @"Saved · new chats may use cached settings if reload fails");
     server.shutdown().await?;
     Ok(())
 }
@@ -128,7 +142,7 @@ async fn config_toggle_save_uses_host_config_and_applies_live_while_offline() ->
 
     let mut app = Box::pin(make_test_app()).await;
     app.config = config.clone();
-    app.local_settings = LocalSettings::from(&config);
+    app.local_settings = crate::test_support::client_settings(&config);
     app.launch_cwd = local_cwd.to_path_buf();
     app.config.cwd = session_cwd.clone();
     app.loader_overrides = loader_overrides;
@@ -200,6 +214,13 @@ async fn config_toggle_save_uses_host_config_and_applies_live_while_offline() ->
         (&app.config.cwd, &app.chat_widget.config_ref().cwd),
         (&session_cwd, &session_cwd),
     );
+
+    std::fs::write(
+        local_cwd.join(".audex/config.toml"),
+        "show_raw_agent_reasoning = true\n",
+    )?;
+    let (_, show_raw_agent_reasoning) = app.load_local_settings().await?;
+    assert!(!show_raw_agent_reasoning);
 
     app_server.shutdown().await?;
     Ok(())

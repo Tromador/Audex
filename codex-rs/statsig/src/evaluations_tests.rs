@@ -3,6 +3,12 @@
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_model_provider::ProviderAuthContext;
+use codex_runtime_agent_instance::RegistrationError;
+use codex_runtime_agent_instance::RuntimeAuthError;
+use http::StatusCode;
+use opentelemetry_sdk::metrics::data::AggregatedMetrics;
+use opentelemetry_sdk::metrics::data::MetricData;
+use opentelemetry_sdk::metrics::data::ScopeMetrics;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use statsig_client::StatsigOptions;
@@ -16,6 +22,25 @@ use wiremock::matchers::path;
 use super::StatsigBootstrapContext;
 use super::StatsigEvaluations;
 use super::StatsigIdentity;
+use super::telemetry::classify_failure;
+
+#[test]
+fn wrapped_errors_keep_their_category_and_status() {
+    let denied = codex_http_client::NetworkPolicyDenied::Destination;
+    for error in [
+        anyhow::Error::new(codex_api::AuthError::Policy(denied)).context("auth"),
+        anyhow::Error::new(codex_backend_client::RequestError::Policy(denied)).context("http"),
+    ] {
+        assert_eq!(classify_failure(&error), ("policy", None));
+    }
+
+    let status = StatusCode::TOO_MANY_REQUESTS;
+    let rejected = RegistrationError::Rejected { status, code: None };
+    let auth =
+        |cause: RuntimeAuthError| classify_failure(&anyhow::Error::new(cause).context("auth"));
+    assert_eq!(auth(rejected.into()), ("auth", Some(status)));
+    assert_eq!(auth(RuntimeAuthError::Unavailable), ("auth", None));
+}
 
 #[tokio::test]
 async fn bootstraps_once_and_refreshes_directly_through_the_sdk() -> anyhow::Result<()> {
@@ -56,10 +81,14 @@ async fn bootstraps_once_and_refreshes_directly_through_the_sdk() -> anyhow::Res
     let bootstrap = json!({"statsigPayload": values(true, 1).to_string()});
     let failed = Mock::given(method("POST"))
         .and(path("/api/codex/statsig/bootstrap"))
-        .respond_with(ResponseTemplate::new(503))
+        .respond_with(ResponseTemplate::new(429))
         .expect(1)
         .mount_as_scoped(&server)
         .await;
+    let metrics = codex_otel::install_global_metrics(codex_otel::MetricsClient::new(
+        codex_otel::MetricsConfig::in_memory("test", "test", "1", Default::default())
+            .with_runtime_reader(),
+    )?);
     let runtime = super::StatsigRuntime::start_process(
         StatsigIdentity::Account(account.clone()),
         server.uri(),
@@ -104,16 +133,43 @@ async fn bootstraps_once_and_refreshes_directly_through_the_sdk() -> anyhow::Res
     let mut evaluations = runtime.evaluations.clone();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        evaluations.wait_for(Option::is_some),
+        evaluations.wait_for(Result::is_ok),
     )
     .await??;
     assert!(PROBE.is_enabled());
+    let mut checks = Vec::new();
+    let mut saw_429 = false;
+    let snapshot = metrics.snapshot()?;
+    for metric in snapshot.scope_metrics().flat_map(ScopeMetrics::metrics) {
+        if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
+            for point in sum.data_points() {
+                let tag = |key: &str| {
+                    let tag = point.attributes().find(|attr| attr.key.as_str() == key);
+                    tag.expect(key).value.to_string()
+                };
+                if metric.name() == "codex.statsig.evaluation.count" {
+                    checks.push((["kind", "name", "reason"].map(tag), point.value()));
+                } else if metric.name() == "codex.statsig.update.count" && tag("result") == "error"
+                {
+                    saw_429 |= tag("failure_category") == "http" && tag("http_status") == "429";
+                }
+            }
+        }
+    }
+    assert!(saw_429);
+    checks.sort();
+    assert_eq!(
+        checks,
+        ["bootstrap_in_progress", "evaluated"]
+            .map(|reason| (["gate", "probe", reason].map(str::to_owned), 1))
+    );
     assert_eq!(
         super::DynamicConfig::new("probe").value(),
         json!({"limit": 1}).as_object().unwrap().clone()
     );
     drop(evaluations);
     super::StatsigRuntime::finish(Some(runtime)).await;
+    metrics.shutdown()?;
     for response in [
         ResponseTemplate::new(503),
         ResponseTemplate::new(200).set_body_json(values(false, 2)),
@@ -146,7 +202,8 @@ async fn bootstraps_once_and_refreshes_directly_through_the_sdk() -> anyhow::Res
         )
     };
     assert_eq!(read(), (true, json!({"limit": 1})));
-    assert!(store.refresh().await.is_err());
+    let failure = classify_failure(&store.refresh().await.unwrap_err());
+    assert_eq!(failure, ("http", Some(StatusCode::SERVICE_UNAVAILABLE)));
     assert_eq!(read(), (true, json!({"limit": 1})));
     store.refresh().await?;
     assert_eq!(read(), (false, json!({"limit": 2})));

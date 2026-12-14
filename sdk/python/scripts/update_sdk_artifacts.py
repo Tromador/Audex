@@ -344,6 +344,11 @@ def _variant_definition_name(base: str, variant: dict[str, Any]) -> str | None:
         return variant["title"]
     props = variant.get("properties")
     if isinstance(props, dict):
+        # Preserve explicit titles for kind-tagged unions without renaming older SDK types.
+        kind = _literal_from_property(props, "kind")
+        if kind is not None and variant.get("title") == f"{_to_pascal_case(kind)}{base}":
+            return variant["title"]
+
         for key in DISCRIMINATOR_KEYS:
             literal = _literal_from_property(props, key)
             if literal is None:

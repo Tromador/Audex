@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 #[path = "text_blocks.rs"]
 pub(super) mod blocks;
+#[path = "text_images.rs"]
+pub(super) mod images;
 #[path = "text_logical.rs"]
 mod logical;
 
@@ -53,7 +55,15 @@ use ratatui::text::Line;
 pub(crate) struct TextLayout {
     blocks: std::sync::OnceLock<blocks::BlockIndex>,
     pub(super) image: Option<std::sync::Arc<crate::transcript_image::TranscriptImage>>,
+    pub(super) tool_image: Option<Box<super::image_requests::Request>>,
     pub(super) image_left_aligned: bool,
+    pub(super) has_markdown_images: bool,
+    inline_images: Vec<images::InlineImage>,
+    // Embedded images occupy presentation rows. Their distance from the end
+    // stays fixed when a leading separator or disclosure is inserted.
+    pub(crate) embedded_images: Vec<(usize, u16, Arc<crate::transcript_image::TranscriptImage>)>,
+    dot_source: Option<Arc<dyn crate::history_cell::HistoryCell>>,
+    pub(super) dot_frame: Option<crate::dot::irc::MessageFrame>,
     logical: Vec<LogicalLine>,
     text: String,
     rows: Vec<TextRow>,
@@ -225,11 +235,33 @@ impl TextLayout {
 
     /// Reflow the same displayed content revision, retaining styles, links and disclosure label.
     pub(super) fn rewrap(&self, width: u16) -> Self {
-        let mut layout = Self::from_logical(self.logical.clone(), width);
+        self.reflow(width, self.inline_images.clone())
+    }
+
+    pub(super) fn for_search(self: Arc<Self>) -> Arc<Self> {
+        if self.inline_images.is_empty() {
+            self
+        } else {
+            Arc::new(self.reflow(self.width, Vec::new()))
+        }
+    }
+
+    fn reflow(&self, width: u16, images: Vec<images::InlineImage>) -> Self {
+        let mut layout = self
+            .dot_source
+            .as_ref()
+            .and_then(|cell| {
+                let frame = self.dot_frame.as_ref()?;
+                Self::from_dot_source(cell, width, frame.protocol, frame.cell_size)
+            })
+            .unwrap_or_else(|| Self::from_logical(self.logical.clone(), width));
+        layout.has_markdown_images = self.has_markdown_images;
+        images::place(&mut layout, images);
         if let Some(control) = &self.disclosure_control {
             layout = layout.with_control(control.label.clone(), control.anchor);
         }
         layout.image = self.image.clone();
+        layout.tool_image = self.tool_image.clone();
         layout.image_left_aligned = self.image_left_aligned;
         if self.leading_blank_hidden {
             layout = layout.without_leading_blank_row();
@@ -665,6 +697,75 @@ impl TextLayout {
             }
         }
     }
+    pub(super) fn from_dot_source(
+        cell: &Arc<dyn crate::history_cell::HistoryCell>,
+        width: u16,
+        protocol: Option<crate::pets::ImageProtocol>,
+        cell_size: Option<(u32, u32)>,
+    ) -> Option<Self> {
+        let message = crate::dot::irc::DotMessageCell::from_cell(cell.as_ref())?;
+        let mut layout = message.layout(width, protocol, cell_size);
+        layout.dot_source = Some(Arc::clone(cell));
+        Some(layout)
+    }
+
+    pub(crate) fn into_dot_lines(self) -> Vec<HyperlinkLine> {
+        self.rows.into_iter().map(|row| row.line).collect()
+    }
+
+    /// Add the gutter and metadata to already wrapped rows. Preserve the body's byte
+    /// ranges and Markdown prefixes so selection, search and reflow use the same text.
+    pub(crate) fn with_dot_frame(
+        mut self,
+        width: u16,
+        frame: crate::dot::irc::MessageFrame,
+        mut before: Vec<HyperlinkLine>,
+        after: Vec<HyperlinkLine>,
+        decorate: impl FnOnce(Vec<HyperlinkLine>) -> Vec<HyperlinkLine>,
+    ) -> Self {
+        let before_len = before.len();
+        before.extend(
+            self.rows
+                .iter_mut()
+                .map(|row| std::mem::take(&mut row.line)),
+        );
+        before.extend(after);
+        let mut body = self.rows.into_iter();
+        self.rows = decorate(before)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut line)| {
+                line.line =
+                    crate::line_truncation::truncate_line_to_width(line.line, usize::from(width));
+                line.clip_hyperlinks_to_width(usize::from(width));
+                if i >= before_len
+                    && let Some(mut row) = body.next()
+                {
+                    row.line = line;
+                    row.content_width = width;
+                    row.first_column += frame.text_left;
+                    row.prefix_columns += frame.text_left;
+                    row
+                } else {
+                    let edge = if i < before_len { 0 } else { self.text.len() };
+                    TextRow {
+                        visual: None,
+                        line,
+                        source: edge..edge,
+                        line_end: None,
+                        content_width: width,
+                        first_column: 0,
+                        prefix_columns: 0,
+                        marker_only: false,
+                        tabs: Default::default(),
+                    }
+                }
+            })
+            .collect();
+        self.dot_frame = Some(frame);
+        self.width = width;
+        self
+    }
 
     pub(super) fn text(&self) -> &str {
         &self.text
@@ -685,12 +786,10 @@ impl TextLayout {
     pub(super) fn visible_image(
         &self,
     ) -> Option<&std::sync::Arc<crate::transcript_image::TranscriptImage>> {
-        self.image.as_ref().filter(|image| {
-            image.columns + 2 <= self.width
-                && (image.protocol != crate::pets::ImageProtocol::Sixel
-                    || crate::transcript_image::terminal_cell_size()
-                        == Some((image.cell_width, image.cell_height)))
-        })
+        // LayoutCache drops these layouts when the frame's cell size changes.
+        self.image
+            .as_ref()
+            .filter(|image| image.columns + 2 <= self.width)
     }
 
     /// A control label is visible activity even when its selectable source is empty.
@@ -735,6 +834,9 @@ impl TextLayout {
 
     /// Resolve a cell coordinate to a grapheme boundary, clamping padding to the row's text.
     pub(super) fn position_at(&self, row: usize, column: u16) -> usize {
+        if let Some(end) = images::label_end_at(self, row, column) {
+            return end;
+        }
         let Some(row) = self.rows.get(row) else {
             return self.text.len();
         };
@@ -866,8 +968,27 @@ impl TextLayout {
                 .map_or(/*default*/ 0, str::len)
     }
 
+    pub(super) fn reading_row(&self, offset: usize, bias: isize) -> usize {
+        let row = self.row_for_offset(offset);
+        let target = row.saturating_add_signed(bias.saturating_neg());
+        // A resize may briefly replace several rows at one offset with a single label.
+        if bias > 0 && !self.inline_images.is_empty() {
+            let first = self.rows.partition_point(|r| r.source.start < offset);
+            return target.max(first.min(row));
+        }
+        target.min(self.row_count().saturating_sub(/*rhs*/ 1))
+    }
+
     /// Find the display row containing a source position, including omitted wrapping whitespace.
     pub(super) fn row_for_offset(&self, offset: usize) -> usize {
+        // Filename and preview rows share the end-of-body offset. Anchor that
+        // offset before the files so late pixels grow down from the label.
+        if offset >= self.text.len()
+            && let Some(frame) = &self.dot_frame
+            && let Some(first) = frame.files.first()
+        {
+            return (usize::from(self.separated) + first.label.start).saturating_sub(1);
+        }
         if self.visible_image().is_some() && offset >= self.text.len() {
             return self.row_count().saturating_sub(1);
         }
@@ -1006,9 +1127,10 @@ impl TextLayout {
         }
     }
 
-    pub(super) fn document_links(&self) -> Vec<(Range<usize>, ReaderLink)> {
-        let mut stops: Vec<(Range<usize>, ReaderLink)> = Vec::new();
-        let mut previous_source = None;
+    pub(super) fn document_links(&self) -> Vec<(Vec<Range<usize>>, ReaderLink)> {
+        // Wrapped table cells can interleave fragments of different links on each row.
+        let mut stops: Vec<(Vec<Range<usize>>, ReaderLink)> = Vec::new();
+        let mut occurrences = std::collections::HashMap::new();
         for (index, row) in self.rows.iter().enumerate() {
             let inset = row.first_column - row.prefix_columns;
             for link in &row.line.hyperlinks {
@@ -1022,21 +1144,26 @@ impl TextLayout {
                 if range.is_empty() {
                     continue;
                 }
-                if let Some((previous, previous_destination)) = stops.last_mut()
+                let index = occurrences
+                    .entry(link.markdown_source)
+                    .or_insert(stops.len());
+                if let Some((ranges, previous_destination)) = stops.get_mut(*index)
                     && *previous_destination == destination
-                    && previous_source == link.markdown_source
-                    && (previous.end == range.start
-                        || (previous_source.is_some()
-                            && self
-                                .text
-                                .get(previous.end..range.start)
-                                .is_some_and(|gap| gap.chars().all(char::is_whitespace))))
                 {
-                    previous.end = range.end;
-                } else {
-                    previous_source = link.markdown_source;
-                    stops.push((range, destination));
+                    // Without a Markdown source offset only touching fragments identify one link.
+                    if let Some(previous) = ranges.last_mut()
+                        && previous.end == range.start
+                    {
+                        previous.end = range.end;
+                        continue;
+                    }
+                    if link.markdown_source.is_some() {
+                        ranges.push(range);
+                        continue;
+                    }
                 }
+                *index = stops.len();
+                stops.push((vec![range], destination));
             }
         }
         stops
@@ -1102,7 +1229,13 @@ impl TextLayout {
         Self {
             blocks: Default::default(),
             image: None,
+            tool_image: None,
             image_left_aligned: false,
+            has_markdown_images: false,
+            inline_images: Vec::new(),
+            embedded_images: Vec::new(),
+            dot_source: None,
+            dot_frame: None,
             logical,
             text,
             mapping_bytes: rows

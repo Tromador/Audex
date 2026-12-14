@@ -5,11 +5,11 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .audex_v8 import require_local_v8_inputs
 from .targets import REPO_ROOT
 from .targets import PackageVariant
 from .targets import TargetSpec
-from .v8 import resolve_codex_v8_cargo_env
-
+from .v8 import cargo_v8_env
 
 CODEX_RS_ROOT = REPO_ROOT / "codex-rs"
 
@@ -68,16 +68,11 @@ def build_source_binaries(
             cmd.extend(["--bin", binary])
 
         cargo_env = None
-        if (
-            entrypoint_bin is None
-            or code_mode_host_bin is None
-            or exec_server_bin is None
-        ):
-            codex_v8_env = resolve_codex_v8_cargo_env(
-                spec, offline=variant.name == "audex"
-            )
-            if codex_v8_env:
-                cargo_env = {**os.environ, **codex_v8_env}
+        if code_mode_host_bin is None:
+            if variant.name == "audex":
+                # Audex packaging never builds or fetches V8; refuse before Bazel.
+                require_local_v8_inputs()
+            cargo_env = {**os.environ, **cargo_v8_env(spec.target)}
 
         print("+", " ".join(cmd))
         subprocess.run(

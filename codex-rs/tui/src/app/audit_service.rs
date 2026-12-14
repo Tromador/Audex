@@ -22,14 +22,10 @@ impl App {
         report: crate::audit::ReportPresentation,
     ) {
         let event = super::thread_events::ThreadBufferedEvent::AuditReport(report);
-        self.ensure_thread_channel(thread_id)
-            .store
-            .lock()
-            .await
-            .push_buffered_event(event.clone());
-        if self.current_displayed_thread_id() == Some(thread_id) {
-            self.handle_thread_event_now(event);
-        }
+        // Buffer for cold replay; a live or resident view receives it once.
+        let store = self.local_thread_event_store(thread_id);
+        store.lock().await.push_buffered_event(event.clone());
+        self.deliver_view_event(thread_id, &store, event);
     }
     pub(super) fn delete_audit(
         &self,
@@ -143,50 +139,57 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
         let client = codex_app_server_client::audit::AuditClient::new(session.request_handle());
-        let run = match client.read(codex_app_server_client::audit::read_run(run_id)).await {
+        let run = match client
+            .read(codex_app_server_client::audit::read_run(run_id))
+            .await
+        {
             Ok(result) => result.run,
             Err(error) => {
-                self.chat_widget.add_error_message(format!("Could not open audit: {error}"));
+                self.chat_widget
+                    .add_error_message(format!("Could not open audit: {error}"));
                 return Ok(AppRunControl::Continue);
             }
         };
         let mut destination = thread;
         match run.origin_thread_id.as_deref() {
-            Some(id) => match ThreadId::from_string(id) {
-                Ok(origin) if origin == thread => {}
-                Ok(origin) => {
-                    match crate::lookup_session_target_with_app_server(
-                        crate::resume_picker::SessionPickerAction::Resume,
-                        session,
-                        &self.config,
-                        id,
-                    )
-                    .await
-                    {
-                        Ok(Some(target)) => {
-                            let control = self.resume_target_session(tui, session, target).await?;
-                            if !matches!(control, AppRunControl::Continue)
-                                || self.current_displayed_thread_id() != Some(origin)
-                            {
-                                return Ok(control);
+            Some(id) => {
+                match ThreadId::from_string(id) {
+                    Ok(origin) if origin == thread => {}
+                    Ok(origin) => {
+                        match crate::lookup_session_target_with_app_server(
+                            crate::resume_picker::SessionPickerAction::Resume,
+                            session,
+                            &self.config,
+                            id,
+                        )
+                        .await
+                        {
+                            Ok(Some(target)) => {
+                                let control = self.resume_target_session(tui, session, target).await?;
+                                if !matches!(control, AppRunControl::Continue)
+                                    || self.current_displayed_thread_id() != Some(origin)
+                                {
+                                    return Ok(control);
+                                }
+                                destination = origin;
                             }
-                            destination = origin;
-                        }
-                        Ok(None) => self.chat_widget.add_info_message(
-                            "Original conversation not found; opening retained audit results only.".into(),
-                            None,
-                        ),
-                        Err(error) => {
-                            self.chat_widget.add_error_message(format!("Could not resume audit conversation: {error}"));
-                            return Ok(AppRunControl::Continue);
+                            Ok(None) => self.chat_widget.add_info_message(
+                                "Original conversation not found; opening retained audit results only.".into(),
+                                None,
+                            ),
+                            Err(error) => {
+                                self.chat_widget.add_error_message(format!("Could not resume audit conversation: {error}"));
+                                return Ok(AppRunControl::Continue);
+                            }
                         }
                     }
+                    Err(_) => self.chat_widget.add_info_message(
+                        "Invalid originating conversation ID; opening retained audit results only."
+                            .into(),
+                        None,
+                    ),
                 }
-                Err(_) => self.chat_widget.add_info_message(
-                    "Invalid originating conversation ID; opening retained audit results only.".into(),
-                    None,
-                ),
-            },
+            }
             None => self.chat_widget.add_info_message(
                 "No originating conversation recorded; opening retained audit results only.".into(),
                 None,
@@ -360,7 +363,8 @@ impl App {
                 let Ok(id) = uuid::Uuid::parse_str(&id) else {
                     continue;
                 };
-                if !self.chat_widget.queue_internal_follow_up(
+                let widget = &mut self.thread_views.current_mut().chat_widget;
+                if !widget.queue_internal_follow_up(
                     format!("Compare completed audit: {}", crate::audit::label(run)),
                     Some(id),
                 ) {

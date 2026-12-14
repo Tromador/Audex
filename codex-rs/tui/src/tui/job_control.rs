@@ -17,6 +17,7 @@ use ratatui::layout::Rect;
 use ratatui::layout::Size;
 
 use crate::key_hint;
+use crate::terminal_program_status::DialogStatus;
 
 use super::Tui;
 
@@ -39,6 +40,8 @@ pub const SUSPEND_KEY: key_hint::KeyBinding = key_hint::ctrl(KeyCode::Char('z'))
 /// and moved into the boxed `'static` event stream without borrowing `self`.
 #[derive(Clone)]
 pub struct SuspendContext {
+    #[cfg(target_os = "linux")]
+    pub(crate) sleep: crate::system_sleep::Control,
     /// Resume intent captured at suspend time; cleared once applied after resume.
     resume_pending: Arc<Mutex<Option<ResumeAction>>>,
     /// Inline viewport cursor row used to place the cursor before yielding during suspend.
@@ -48,6 +51,8 @@ pub struct SuspendContext {
 impl SuspendContext {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            sleep: crate::system_sleep::Control::default(),
             resume_pending: Arc::new(Mutex::new(None)),
             suspend_cursor_y: Arc::new(AtomicU16::new(0)),
         }
@@ -59,7 +64,11 @@ impl SuspendContext {
     ///   otherwise record `RealignInline`.
     /// - Update the cached inline cursor row so suspend can place the cursor meaningfully.
     /// - Trigger SIGTSTP so the process can be resumed and continue drawing with the saved state.
-    pub(crate) fn suspend(&self, alt_screen_active: &Arc<AtomicBool>) -> Result<()> {
+    pub(crate) fn suspend(
+        &self,
+        alt_screen_active: &Arc<AtomicBool>,
+        dialog_status: &mut DialogStatus,
+    ) -> Result<()> {
         // A launcher can supply a PTY without making it our controlling terminal.
         // Leave the TUI intact if we couldn't verify ownership on resume.
         if unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) } == -1 {
@@ -74,10 +83,16 @@ impl SuspendContext {
         }
         let y = self.suspend_cursor_y.load(Ordering::Relaxed);
         let _ = execute!(stdout(), MoveTo(0, y), Show);
+        // The dialog loop reports again when it resumes waiting for input.
+        dialog_status.clear();
         if let Err(err) = crate::terminal_program_status::clear_terminal_program_status() {
             tracing::debug!(error = %err, "failed to clear terminal program status before suspend");
         }
+        #[cfg(target_os = "linux")]
+        self.sleep.prepare_for_job_control_suspend();
         let suspend_result = suspend_process();
+        #[cfg(target_os = "linux")]
+        self.sleep.resume_after_job_control_suspend();
         crate::terminal_program_status::invalidate_terminal_program_status();
         suspend_result?;
         super::reapply_raw_mode_after_resume()?;
@@ -187,6 +202,9 @@ pub(crate) enum PreparedResumeAction {
 
 impl PreparedResumeAction {
     pub(crate) fn apply(self, tui: &mut Tui, screen_size: Size) -> Result<()> {
+        if let Some(resume) = &mut tui.terminal_resume {
+            resume.invalidate();
+        }
         tui.terminal.invalidate_cursor_state();
         match self {
             PreparedResumeAction::RealignViewport(area) => {

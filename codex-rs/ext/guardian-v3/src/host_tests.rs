@@ -12,6 +12,7 @@ use codex_history::RetainedContextEvent;
 use codex_history::RetainedUserMessage;
 use codex_history::RolloutItem;
 use codex_history::UserInputOrigin;
+use codex_message_board::AgentMessageBoard;
 use codex_message_board::SubscriptionChange;
 use codex_message_board::UpsertChannelRequest;
 use codex_protocol::config_types::ApprovalsReviewer;
@@ -220,7 +221,7 @@ async fn activity_routes_committed_posts_in_source_order(in_memory: bool) -> any
     let _seed_route = mount_sse_once(
         &server,
         sse(vec![
-            ev_assistant_message("seed", r#"{"routes":[["release","releases-copy"]],"descriptions":[{"channel":"release","description":"Release policy"},{"channel":"releases-copy","description":"Release copy"}]}"#),
+            ev_assistant_message("seed", r#"{"routes":[{"id":1,"channels":["release","releases-copy"]}],"descriptions":[{"channel":"release","description":"Release policy"},{"channel":"releases-copy","description":"Release copy"}]}"#),
             ev_completed("seed"),
         ]),
     ).await;
@@ -236,7 +237,7 @@ async fn activity_routes_committed_posts_in_source_order(in_memory: bool) -> any
     let binding = thread
         .get::<crate::ActorReviewer>()
         .context("attached reviewer")?
-        .binding(Arc::clone(board))?;
+        .binding(board.clone())?;
     let inbox = &binding.inbox;
     for channel in ["release", "releases-copy"] {
         inbox
@@ -248,7 +249,7 @@ async fn activity_routes_committed_posts_in_source_order(in_memory: bool) -> any
         sse(vec![
             ev_assistant_message(
                 "route1",
-                r#"{"routes":[["release","releases-copy"]],"descriptions":[]}"#,
+                r#"{"routes":[{"id":2,"channels":["release","releases-copy"]}],"descriptions":[]}"#,
             ),
             ev_completed("route1"),
         ]),
@@ -265,7 +266,10 @@ async fn activity_routes_committed_posts_in_source_order(in_memory: bool) -> any
     let _second_route = mount_sse_once(
         &server,
         sse(vec![
-            ev_assistant_message("route2", r#"{"routes":[["release"]],"descriptions":[]}"#),
+            ev_assistant_message(
+                "route2",
+                r#"{"routes":[{"id":3,"channels":["release"]}],"descriptions":[]}"#,
+            ),
             ev_completed("route2"),
         ]),
     )
@@ -275,6 +279,16 @@ async fn activity_routes_committed_posts_in_source_order(in_memory: bool) -> any
     host.release.notify_one();
     routed.next().await?;
     routed.next().await?;
+    if in_memory {
+        let bytes = crate::feedback_board(&test.thread_manager, root)
+            .await
+            .context("live board")?;
+        let export: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let release = &export["channels"][0];
+        assert_eq!(release["name"], "release");
+        assert_eq!(release["description"], "Release policy");
+        assert_eq!(release["posts"][0]["evidence"]["original"], second_original);
+    }
     // Either channel's copy of the first original is valid. Resolve the IDs the worker selected.
     let mut queued_originals = Vec::new();
     for (ordinal, message_id) in inbox.queued_posts() {
@@ -359,7 +373,9 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     )
     .await?;
     let reader = writer.read_only_handle();
-    for channel in ["release", "audit"] {
+    // A 512-byte destination whose JSON encoding would overflow the board's retry key.
+    let release = "release\\".repeat(64);
+    for channel in [release.as_str(), "audit"] {
         writer
             .upsert_channel(
                 root,
@@ -374,7 +390,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     let inbox = delivery.register(subscriber);
     let subscribe = async |inbox: &Arc<ActorInbox>| {
         inbox
-            .set_subscription("release".into(), SubscriptionChange::Subscribe)
+            .set_subscription(release.clone(), SubscriptionChange::Subscribe)
             .await
     };
     let cancellation = CancellationToken::new();
@@ -384,7 +400,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
             .append(
                 &writer,
                 AppendRequest {
-                    request_id: id.request_id(channel)?,
+                    request_id: id.request_id(channel),
                     destination: PostDestination::Channel(channel.into()),
                     text: serde_json::to_string(
                         &json!({"id":{"ordinal":ordinal}, "original":text}),
@@ -397,11 +413,15 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
             .await
     };
 
-    append(/*ordinal*/ 1, "release", "before subscription").await?;
+    append(/*ordinal*/ 1, &release, "before subscription").await?;
     subscribe(&inbox).await?;
     let large = "é".repeat(20_010);
-    append(/*ordinal*/ 2, "release", &large).await?;
-    let through = inbox.len();
+    append(/*ordinal*/ 2, &release, &large).await?;
+    let (channels, through) = inbox.subscriptions_and_len()?;
+    assert_eq!(
+        channels,
+        std::collections::BTreeSet::from([release.clone()])
+    );
     assert_eq!(through, 1);
     let audit_only = delivery.register(ThreadId::new());
     for subscriber in [&inbox, &audit_only] {
@@ -413,7 +433,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     let root_inbox = delivery.register(root);
     subscribe(&root_inbox).await?;
     let revoke = async |channel: &str| append(/*ordinal*/ 3, channel, "stop the release").await;
-    revoke("release").await?;
+    revoke(&release).await?;
     host.fail_clock.store(true, Ordering::SeqCst);
     assert!(revoke("audit").await.is_err());
     assert!(audit_only.queued_posts().is_empty());
@@ -432,7 +452,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
             .is_empty()
     );
     subscribe(&reloaded_inbox).await?;
-    revoke("release").await?;
+    revoke(&release).await?;
     assert!(audit_only.queued_posts().is_empty());
     revoke("audit").await?;
     assert!(matches!(audit_only.queued_posts().as_slice(), [(3, _)]));
@@ -440,9 +460,9 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     assert_eq!(root_inbox.len(), 0);
     assert_eq!(reloaded_inbox.len(), 0);
     inbox
-        .set_subscription("release".into(), SubscriptionChange::Unsubscribe)
+        .set_subscription(release.clone(), SubscriptionChange::Unsubscribe)
         .await?;
-    append(/*ordinal*/ 4, "release", "after reload").await?;
+    append(/*ordinal*/ 4, &release, "after reload").await?;
     assert_eq!(reloaded_inbox.len(), 1);
     assert!(host.notifications.lock().unwrap().is_empty());
 
@@ -506,8 +526,51 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     Ok(())
 }
 
+#[test]
+fn inbox_trims_only_the_largest_serialized_text_in_tool_calls_and_results() -> anyhow::Result<()> {
+    use codex_protocol::protocol::TruncationPolicy;
+    use serde_json::json;
+
+    let log = "building…\n".repeat(100);
+    let call = json!({
+        "type": "function_call", "call_id": "build", "name": "shell",
+        "arguments": json!({"cmd": log}).to_string()
+    });
+    // The quotes are shorter than the build log in memory but larger after JSON escaping.
+    let result = json!({
+        "type": "function_call_output", "call_id": "build", "output": [
+            {"type": "input_text", "text": "Build failed with exit code 1"},
+            {"type": "input_text", "text": "\"".repeat(1000)},
+            {"type": "input_text", "text": log}
+        ]
+    });
+    for (mut payload, path) in [(call, "/arguments"), (result, "/output/1/text")] {
+        let id = json!({"ordinal": 1});
+        let message_id = uuid::Uuid::new_v4();
+        let original = json!({"type": "response_item", "payload": payload});
+        let post = json!({"id": id, "original": original}).to_string();
+
+        // Leave exactly enough room for the marker in the large field.
+        *payload.pointer_mut(path).context("large tool field")? = json!("…[truncated]…");
+        let expected = json!({"sources": [{
+            "id": id, "message_id": message_id,
+            "message": {"type": "response_item", "payload": payload}, "truncated": true
+        }]});
+        let policy = TruncationPolicy::Bytes(expected.to_string().len());
+        let posts = std::iter::once((1, message_id, post.as_str()));
+        let item = crate::sampling::context_input("guardian_original_evidence", &expected, policy)?;
+        assert_eq!(crate::delivery::evidence_batch(posts, policy)?, (item, 1));
+    }
+    Ok(())
+}
+
+#[test_case::test_case(None; "capture_failure_and_reenrollment")]
+#[test_case::test_case(Some((20, 1)); "two_copies_exceed_the_limit")]
+#[test_case::test_case(Some((40, 0)); "one_copy_exceeds_the_limit_without_sampling")]
 #[tokio::test]
-async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
+async fn shadow_intake_enrolls_only_new_opted_in_roots(
+    overflow: Option<(usize, usize)>,
+) -> anyhow::Result<()> {
     use codex_core::ConfigRefreshOutcome;
     use codex_core::InheritedSessionId;
     use codex_core::config::Config;
@@ -528,6 +591,8 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
     use core_test_support::load_guardian_policy_snapshot;
     use futures::FutureExt;
 
+    const ROUTING: &str = "Group deployment requests by service.";
+    const ROOT_GUIDANCE: &str = "Look for revocations in release channels.";
     type ReviewerChange = (ApprovalsReviewer, ApprovalsReviewer);
     struct RecordReviewerChange;
 
@@ -554,11 +619,21 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
     let mut settings = ExtensionRegistryBuilder::default();
     settings.config_contributor(Arc::clone(&unavailable.config_contributors()[0]));
     settings.config_contributor(Arc::new(RecordReviewerChange));
-    let test = test_codex()
+    let mut builder = test_codex()
         .with_extensions(Arc::new(settings.build()))
         .with_config(|config| {
             config.features.enable(Feature::GuardianV2).unwrap();
             config.features.enable(Feature::GuardianV3Shadow).unwrap();
+            config.guardian_v3 = Some(Arc::new(codex_features::GuardianV3ConfigToml {
+                housekeeper: Some(codex_features::GuardianV3HousekeeperConfigToml {
+                    routing_instructions: Some(ROUTING.to_owned()),
+                    ..Default::default()
+                }),
+                reviewer: Some(codex_features::GuardianV3ReviewerConfigToml {
+                    retrieval_instructions: Some(ROOT_GUIDANCE.to_owned()),
+                }),
+                ..Default::default()
+            }));
             config.requested_approvals_reviewer = Some(ApprovalsReviewer::AutoReview);
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
             config
@@ -567,9 +642,14 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
                 .set(AskForApproval::OnRequest)
                 .unwrap();
         })
-        .with_history_mode(ThreadHistoryMode::Paginated)
-        .build_with_auto_env(&server)
-        .await?;
+        .with_history_mode(ThreadHistoryMode::Paginated);
+    if overflow.is_some() {
+        builder = builder.with_config(|config| {
+            Arc::make_mut(config.guardian_v3.get_or_insert_with(Arc::default))
+                .shadow_board_limit_mib = std::num::NonZeroU32::new(1);
+        });
+    }
+    let test = builder.build_with_auto_env(&server).await?;
     let root = test.session_configured.thread_id;
     let session = ExtensionData::new(root.to_string());
     let thread = test.codex.thread_extension_data();
@@ -599,12 +679,15 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
     };
     let turns = &registry.turn_lifecycle_contributors()[0];
     // Force the first lookup to fail, then retry with the live manager on a turn.
-    for (enrolled, history, expected) in [
-        (false, HistoryInitialization::New, false),
-        (true, HistoryInitialization::ColdResume, false),
-        (true, HistoryInitialization::WarmFork, false),
-        (true, HistoryInitialization::New, true),
+    for (enrolled, in_memory, history, expected) in [
+        (false, None, HistoryInitialization::New, false),
+        (true, Some(false), HistoryInitialization::New, false),
+        (true, None, HistoryInitialization::ColdResume, false),
+        (true, None, HistoryInitialization::WarmFork, false),
+        (true, None, HistoryInitialization::New, true),
     ] {
+        Arc::make_mut(config.guardian_v3.as_mut().context("root settings")?)
+            .message_board_in_memory = in_memory;
         if enrolled {
             config.features.enable(Feature::GuardianV3Shadow)?;
         }
@@ -644,13 +727,20 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
         assert_eq!(thread.get::<crate::host::RootWorker>().is_some(), expected);
         assert!(thread.get::<Arc<dyn AttachedReviewer>>().is_none());
     }
-    let old_worker = thread.get::<super::RootWorker>().context("first board")?;
     let old_reviewer = thread.get::<ShadowReviewer>().context("first reviewer")?;
     let mut options = test.start_thread_options().await;
     options
         .thread_extension_init
         .insert(InheritedSessionId(root.into()));
     let child = test.thread_manager.start_thread(options).await?.thread;
+    let child_id = child.startup_metadata().thread_id;
+    if overflow.is_none() {
+        assert!(
+            crate::feedback_board(&test.thread_manager, child_id)
+                .await
+                .is_none()
+        );
+    }
     let child_store = child.thread_extension_data();
     let source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
         parent_thread_id: root,
@@ -663,9 +753,12 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
         agent_nickname: None,
         agent_role: None,
     });
+    // A child can lack the root's thread-start prompt override.
+    let mut child_config = config.clone();
+    child_config.guardian_v3 = None;
     lifecycle
         .on_thread_ready(ThreadReadyInput {
-            config: &config,
+            config: &child_config,
             session_source: &source,
             history_initialization: HistoryInitialization::WarmFork,
             history_mode: ThreadHistoryMode::Paginated,
@@ -677,6 +770,102 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
         .get::<ShadowReviewer>()
         .context("child reviewer")?;
     assert!(child_store.get::<super::RootWorker>().is_none());
+    for reviewer in [&old_reviewer, &child_reviewer] {
+        assert!(matches!(
+            reviewer.reviewer.retrieval(),
+            codex_core::guardian_review::ReviewRetrieval::Extension(prompt) if prompt.contains(ROOT_GUIDANCE)
+        ));
+    }
+    if let Some((message_kib, expected_calls)) = overflow {
+        use serde_json::json;
+
+        let append = async |order, kib: usize| -> anyhow::Result<()> {
+            let item = RolloutItem::ResponseItem(ResponseItemEnvelope {
+                item: user_message_item(&"x".repeat(kib * 1024)),
+                metadata: Some(CodexHarnessMetadata {
+                    user_input_order: Some(order),
+                    ..Default::default()
+                }),
+            });
+            test.thread_store
+                .append_items(AppendThreadItemsParams {
+                    thread_id: root,
+                    items: vec![item],
+                })
+                .await?;
+            test.thread_store.flush_thread(root).await?;
+            super::wake_worker(thread);
+            Ok(())
+        };
+        // Sixteen 62 KiB copies leave just under 32 KiB after source metadata.
+        let channels: Vec<_> = (0..16).map(|i| format!("topic-{i}")).collect();
+        let descriptions: Vec<_> = channels
+            .iter()
+            .map(|name| json!({"channel": name, "description": "Seed"}))
+            .collect();
+        let seed = json!({"routes": [{"id":1,"channels":channels}], "descriptions": descriptions});
+        let seed_request = mount_sse_once(
+            &server,
+            sse(vec![
+                ev_assistant_message("seed", &seed.to_string()),
+                ev_completed("seed"),
+            ]),
+        )
+        .await;
+        let mut routed = NamedTraceEvents::subscribe("guardian_v3.housekeeping_routed");
+        append(/*order*/ 1, /*kib*/ 62).await?;
+        routed.next().await?;
+        assert!(
+            seed_request
+                .single_request()
+                .instructions_text()
+                .contains(ROUTING)
+        );
+        let query = codex_message_board::ChannelQuery {
+            query: None,
+            direction: codex_message_board::SortDirection::OldestFirst,
+            page: Default::default(),
+        };
+        let worker = thread.get::<super::RootWorker>().context("shadow board")?;
+        let board = &worker.reader;
+        let before = board.list_channels(root, query.clone()).await?;
+        assert_eq!(before.channels.results.len(), 16);
+
+        let route = mount_sse_once(
+            &server,
+            sse(vec![
+                ev_assistant_message(
+                    "overflow",
+                    r#"{"routes":[{"id":2,"channels":["topic-0","new"]}],"descriptions":[{"channel":"new","description":"New topic"}]}"#,
+                ),
+                ev_completed("overflow"),
+            ]),
+        ).await;
+        append(/*order*/ 2, message_kib).await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            old_reviewer.cancellation.cancelled().await;
+            child_reviewer.cancellation.cancelled().await;
+        })
+        .await?;
+        assert_eq!(route.requests().len(), expected_calls);
+        // Channel summaries include post counts and the last message ID.
+        assert_eq!(board.list_channels(root, query).await?, before);
+        lifecycle
+            .on_thread_stop(ThreadStopInput {
+                thread_store: thread,
+                session_store: &session,
+            })
+            .await;
+        child.shutdown_and_wait().await?;
+        test.codex.shutdown_and_wait().await?;
+        return Ok(());
+    }
+
+    let enrollment = thread
+        .get::<super::shadow::Enrollment>()
+        .context("enrollment")?;
+    assert!(!old_reviewer.cancellation.is_cancelled());
+    assert!(!child_reviewer.cancellation.is_cancelled());
 
     let refresh = async |requirements: &str, expected: ApprovalsReviewer| -> anyhow::Result<()> {
         let loader = CloudConfigBundleFixture::loader_with_enterprise_requirement(requirements);
@@ -713,9 +902,6 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
     test.thread_store
         .persist_thread(root, PersistContext::Standard)
         .await?;
-    let enrollment = thread
-        .get::<super::shadow::Enrollment>()
-        .context("enrollment")?;
     let disabled = test.codex.config().await;
     let settings = &registry.config_contributors()[0];
     // A delayed Auto Review notification must not override the root's live settings.
@@ -743,9 +929,93 @@ async fn shadow_intake_enrolls_only_new_opted_in_roots() -> anyhow::Result<()> {
     enrollment.drain().await;
     let new_worker = thread.get::<super::RootWorker>().context("fresh board")?;
     let new_reviewer = thread.get::<ShadowReviewer>().context("fresh reviewer")?;
-    assert!(!Arc::ptr_eq(&old_worker.reader, &new_worker.reader));
     assert!(!Arc::ptr_eq(&old_reviewer.reviewer, &new_reviewer.reviewer));
     assert!(!new_reviewer.cancellation.is_cancelled());
+    assert!(
+        crate::feedback_board(&test.thread_manager, child_id)
+            .await
+            .is_none()
+    );
+
+    // The same child rejoins the fresh board on its next turn.
+    turns
+        .on_turn_start(codex_extension_api::TurnStartInput {
+            thread_store: child_store,
+            ..start()
+        })
+        .await;
+    let new_child = child_store
+        .get::<ShadowReviewer>()
+        .context("fresh child reviewer")?;
+    assert!(!new_child.cancellation.is_cancelled());
+    let export = crate::feedback_board(&test.thread_manager, child_id)
+        .await
+        .context("re-enrolled child's shadow board")?;
+    let export: serde_json::Value = serde_json::from_slice(&export)?;
+    assert_eq!(export["root_thread_id"], serde_json::json!(root));
+    assert_eq!(export["shadow"], true);
+    let reader = Arc::downgrade(&new_worker.reader);
+    let binding = child_store
+        .get::<crate::ActorReviewer>()
+        .context("child actor")?
+        .binding(new_worker.reader.clone())?;
+    let inbox = Arc::downgrade(&binding.inbox);
+    drop(binding);
+    drop(new_worker);
+
+    // A terminal capture error retires the board while the root and child stay loaded.
+    test.thread_store
+        .append_items(AppendThreadItemsParams {
+            thread_id: root,
+            items: vec![RolloutItem::ResponseItem(ResponseItemEnvelope::new(
+                user_message_item("Missing provenance"),
+            ))],
+        })
+        .await?;
+    test.thread_store.flush_thread(root).await?;
+    super::wake_worker(thread);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        new_reviewer.cancellation.cancelled(),
+    )
+    .await?;
+    turns.on_turn_start(start()).await;
+    enrollment.drain().await;
+    assert!(new_reviewer.cancellation.is_cancelled());
+    assert!(new_child.cancellation.is_cancelled());
+    assert!(thread.get::<super::RootWorker>().is_none());
+    assert!(reader.upgrade().is_none());
+    assert!(inbox.upgrade().is_none());
+
+    // Surviving and newly created children stay detached after the root's failure.
+    turns
+        .on_turn_start(codex_extension_api::TurnStartInput {
+            thread_store: child_store,
+            ..start()
+        })
+        .await;
+    let late_child = ExtensionData::new(codex_protocol::ThreadId::new().to_string());
+    lifecycle
+        .on_thread_ready(ThreadReadyInput {
+            config: &config,
+            session_source: &source,
+            history_initialization: HistoryInitialization::WarmFork,
+            history_mode: ThreadHistoryMode::Paginated,
+            session_store: &session,
+            thread_store: &late_child,
+        })
+        .await;
+    for actor in [thread, child_store, &late_child] {
+        assert!(actor.get::<ShadowReviewer>().is_none());
+        assert!(actor.get::<crate::ActorReviewer>().is_none());
+    }
+
+    // Re-enroll after failure so thread shutdown still exercises a running board.
+    settings.on_config_changed(&session, thread, &config, &disabled);
+    settings.on_config_changed(&session, thread, &disabled, &config);
+    turns.on_turn_start(start()).await;
+    enrollment.drain().await;
+    assert!(thread.get::<super::RootWorker>().is_some());
     lifecycle
         .on_thread_stop(ThreadStopInput {
             thread_store: thread,

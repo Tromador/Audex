@@ -26,11 +26,10 @@ use codex_extension_api::TurnAbortInput;
 use codex_extension_api::TurnLifecycleContributor;
 use codex_extension_api::TurnStartInput;
 use codex_extension_api::TurnStopInput;
-use codex_features::GuardianV3HousekeeperConfigToml;
+use codex_features::GuardianV3ConfigToml;
 use codex_guardian_reviewer::ReviewerTasks;
 use codex_guardian_reviewer::routes_approval_policy_to_guardian;
 use codex_history::HistoryInitialization;
-use codex_message_board::AgentMessageBoard;
 use codex_message_board::LocalAgentMessageBoard;
 use codex_message_board::MessageBoardHost;
 use codex_protocol::AgentPath;
@@ -47,6 +46,8 @@ use crate::Housekeeper;
 use crate::LiveDelivery;
 use crate::local_board;
 use crate::local_board_options;
+use crate::shadow_metrics::BoardSize;
+use crate::shadow_metrics::ShadowMetrics;
 
 #[path = "shadow.rs"]
 mod shadow;
@@ -61,29 +62,12 @@ pub fn install(
     config: &Config,
     board_host: impl Fn(ThreadId) -> Arc<dyn MessageBoardHost> + Send + Sync + 'static,
 ) {
-    let settings = config.guardian_v3.as_deref();
     let host = Arc::new(Host {
-        shadow: false,
+        roots: Arc::new(Roots::Live {
+            settings: BoardSettings::live(config),
+            deliveries: Mutex::default(),
+        }),
         manager,
-        deliveries: Arc::default(),
-        storage: if settings
-            .and_then(|settings| settings.message_board_in_memory)
-            .unwrap_or(false)
-        {
-            BoardStorage::Memory
-        } else {
-            BoardStorage::File(config.sqlite_config().clone())
-        },
-        housekeeper: Arc::new(
-            settings
-                .and_then(|settings| settings.housekeeper.clone())
-                .unwrap_or_default(),
-        ),
-        retrieval: crate::board_retrieval(
-            settings
-                .and_then(|settings| settings.reviewer.as_ref())
-                .and_then(|reviewer| reviewer.retrieval_instructions.as_deref()),
-        ),
         board_host: Arc::new(board_host),
     });
     registry.thread_lifecycle_contributor(host.clone());
@@ -97,12 +81,8 @@ pub fn install_shadow(
     board_host: impl Fn(ThreadId) -> Arc<dyn MessageBoardHost> + Send + Sync + 'static,
 ) {
     let host = Arc::new(Host {
-        shadow: true,
+        roots: Arc::new(Roots::Shadow(Mutex::default())),
         manager,
-        deliveries: Arc::default(),
-        storage: BoardStorage::Memory,
-        housekeeper: Arc::default(),
-        retrieval: crate::board_retrieval(/*instructions*/ None),
         board_host: Arc::new(board_host),
     });
     registry.thread_lifecycle_contributor(host.clone());
@@ -112,11 +92,13 @@ pub fn install_shadow(
 
 impl Host {
     fn enabled(&self, config: &Config) -> bool {
-        !self.shadow
+        matches!(*self.roots, Roots::Live { .. })
             || (config
                 .features
                 .enabled(codex_features::Feature::GuardianV3Shadow)
                 && config.features.enabled(codex_features::Feature::GuardianV2)
+                // A shadow must never open the durable board used by live GV3.
+                && message_board_in_memory(config).unwrap_or(true)
                 && routes_approval_policy_to_guardian(
                     config.permissions.approval_policy.value(),
                     config.approvals_reviewer,
@@ -133,35 +115,80 @@ enum IntakeStart {
     Restart,
 }
 
-#[derive(Clone)]
+fn message_board_in_memory(config: &Config) -> Option<bool> {
+    config.guardian_v3.as_ref()?.message_board_in_memory
+}
+
 enum BoardStorage {
     File(SqliteConfig),
     Memory,
+}
+
+struct BoardSettings {
+    storage: BoardStorage,
+    config: Arc<GuardianV3ConfigToml>,
+    retrieval: ReviewRetrieval,
+}
+
+impl BoardSettings {
+    fn live(config: &Config) -> Self {
+        let storage = if message_board_in_memory(config).unwrap_or(false) {
+            BoardStorage::Memory
+        } else {
+            BoardStorage::File(config.sqlite_config().clone())
+        };
+        Self::new(config, storage)
+    }
+
+    fn new(config: &Config, storage: BoardStorage) -> Self {
+        let config = config.guardian_v3.clone().unwrap_or_default();
+        let retrieval = crate::board_retrieval(
+            config
+                .reviewer
+                .as_ref()
+                .and_then(|reviewer| reviewer.retrieval_instructions.as_deref()),
+        );
+        Self {
+            storage,
+            config,
+            retrieval,
+        }
+    }
+}
+
+pub(super) struct PublishedBoard {
+    pub(super) delivery: Arc<LiveDelivery>,
+    retrieval: ReviewRetrieval,
 }
 
 // Shared by loaded actors, even before their first review.
 // Only the root can initialize the cursor, using its own history.
 #[derive(Default)]
 pub(super) struct TreeDelivery {
-    pub(super) delivery: OnceLock<Arc<LiveDelivery>>,
+    pub(super) board: OnceLock<PublishedBoard>,
     stop: CancellationToken,
     actors: Mutex<Vec<Weak<ActorReviewer>>>,
 }
 
+enum Roots {
+    // Live settings come from server startup. Each shadow root supplies its own.
+    Live {
+        settings: BoardSettings,
+        deliveries: Mutex<HashMap<ThreadId, Weak<TreeDelivery>>>,
+    },
+    Shadow(Mutex<HashMap<ThreadId, Weak<shadow::Enrollment>>>),
+}
+
 #[derive(Clone)]
 struct Host {
-    shadow: bool,
+    roots: Arc<Roots>,
     manager: Weak<ThreadManager>,
-    deliveries: Arc<Mutex<HashMap<ThreadId, Weak<TreeDelivery>>>>,
-    storage: BoardStorage,
-    housekeeper: Arc<GuardianV3HousekeeperConfigToml>,
-    retrieval: ReviewRetrieval,
     board_host: Arc<dyn Fn(ThreadId) -> Arc<dyn MessageBoardHost> + Send + Sync>,
 }
 
 pub(super) struct RootWorker {
     pub(super) shadow: bool,
-    pub(super) reader: Arc<dyn AgentMessageBoard>,
+    pub(super) reader: Arc<LocalAgentMessageBoard>,
     // Live wakes coalesce. Callers that need to wait supply a reply sender.
     wake: mpsc::Sender<Option<oneshot::Sender<()>>>,
     lifetime: ReviewerTasks,
@@ -184,11 +211,11 @@ pub async fn route_pending_history(root: Arc<CodexThread>) -> Result<(), ReviewP
 }
 
 impl Host {
-    fn tree_delivery(&self, root: ThreadId) -> Arc<TreeDelivery> {
-        let mut deliveries = self
-            .deliveries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    fn tree_delivery(
+        deliveries: &Mutex<HashMap<ThreadId, Weak<TreeDelivery>>>,
+        root: ThreadId,
+    ) -> Arc<TreeDelivery> {
+        let mut deliveries = deliveries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tree) = deliveries.get(&root).and_then(Weak::upgrade)
             && !tree.stop.is_cancelled()
         {
@@ -204,6 +231,7 @@ impl Host {
         &self,
         identity: &shadow::Actor,
         tree: &Arc<TreeDelivery>,
+        retrieval: &ReviewRetrieval,
         cancellation: CancellationToken,
     ) -> Arc<ActorReviewer> {
         Arc::new(ActorReviewer::new(
@@ -211,7 +239,7 @@ impl Host {
             identity.root,
             identity.actor,
             identity.path.clone(),
-            self.retrieval.clone(),
+            retrieval.clone(),
             Arc::clone(tree),
             cancellation,
         ))
@@ -220,9 +248,11 @@ impl Host {
     async fn activate(
         &self,
         root: ThreadId,
-        tree: &TreeDelivery,
+        tree: &Arc<TreeDelivery>,
         thread: &ExtensionData,
         start: IntakeStart,
+        settings: &BoardSettings,
+        shadow_root: Option<Weak<CodexThread>>,
     ) -> anyhow::Result<()> {
         let history = self
             .manager
@@ -231,7 +261,7 @@ impl Host {
             .thread_store();
         let cursor = match start {
             IntakeStart::Initial(mode, initialization) => {
-                if matches!(self.storage, BoardStorage::Memory) {
+                if matches!(settings.storage, BoardStorage::Memory) {
                     anyhow::ensure!(
                         matches!(
                             initialization,
@@ -249,7 +279,7 @@ impl Host {
             }
         };
         let board_host = (self.board_host)(root);
-        let board = match &self.storage {
+        let board = match &settings.storage {
             BoardStorage::File(sqlite) => {
                 local_board(sqlite.clone(), root.into())
                     .read_write()
@@ -271,17 +301,18 @@ impl Host {
         if tree.stop.is_cancelled() {
             return Ok(());
         }
-        let reader: Arc<dyn AgentMessageBoard> = Arc::new(board.read_only_handle());
+        let reader = Arc::new(board.read_only_handle());
         let lifetime = ReviewerTasks {
             cancellation: tree.stop.child_token(),
             ..Default::default()
         };
         let (wake, mut wakes) = mpsc::channel::<Option<oneshot::Sender<()>>>(1);
         let initial_position = cursor.position();
-        let delivery = Arc::clone(
-            tree.delivery
-                .get_or_init(|| Arc::new(LiveDelivery::from_cursor(cursor))),
-        );
+        let published = tree.board.get_or_init(|| PublishedBoard {
+            delivery: Arc::new(LiveDelivery::from_cursor(cursor)),
+            retrieval: settings.retrieval.clone(),
+        });
+        let delivery = Arc::clone(&published.delivery);
         let saved = delivery.cursor();
         // A surviving child can keep a cursor behind the resumed root's history tail.
         if saved.position().thread_id == initial_position.thread_id
@@ -289,11 +320,17 @@ impl Host {
         {
             let _ = wake.try_send(None);
         }
-        let shadow = self.shadow;
+        let shadow = shadow_root.is_some();
+        let intake_guard = shadow_root.map(|root| shadow::IntakeGuard {
+            root,
+            tree: Arc::clone(tree),
+        });
+        let metrics = thread.get::<ShadowMetrics>();
         let manager = self.manager.clone();
-        let settings = Arc::clone(&self.housekeeper);
+        let config = Arc::clone(&settings.config);
         let cancellation = lifetime.cancellation.clone();
         lifetime.tasks.spawn(async move {
+            let mut failure_stage = "housekeeper";
             let work = async {
                 let board = Arc::new(board);
                 let mut housekeeper = None;
@@ -321,6 +358,7 @@ impl Host {
                         continue;
                     };
                     let snapshot = cursor.snapshot(records).inspect_err(|error| {
+                        failure_stage = "capture";
                         tracing::warn!(root_thread_id = %root, %error, "Guardian intake rejected stored evidence");
                     })?;
                     if !snapshot.source_advanced() {
@@ -347,13 +385,17 @@ impl Host {
                             let startup = async {
                                 let manager = manager.upgrade().context("Guardian host stopped")?;
                                 let parent = manager.get_thread(root).await?;
-                                Housekeeper::new(
+                                let mut worker = Housekeeper::new(
                                     board.clone(),
                                     Arc::clone(&delivery),
                                     &parent,
                                     &manager,
-                                    &settings,
-                                ).await
+                                    config.housekeeper.as_ref().unwrap_or(&Default::default()),
+                                ).await?;
+                                if shadow {
+                                    worker.shadow_size = Some(BoardSize::new(config.shadow_board_limit_mib));
+                                }
+                                anyhow::Ok(worker)
                             };
                             let Some(worker) = cancellation.run_until_cancelled(startup).await else {
                                 break;
@@ -362,7 +404,11 @@ impl Host {
                         }
                     };
                     // route_next drains accepted appends before honoring cancellation.
-                    while housekeeper.route_next(&snapshot, &cancellation).await? != 0 {}
+                    while housekeeper.route_next(&snapshot, &cancellation).await? != 0 {
+                        if let (Some(size), Some(metrics)) = (housekeeper.shadow_size, &metrics) {
+                            size.record(metrics);
+                        }
+                    }
                     finish();
                     tracing::debug!(
                         name: "guardian_v3.housekeeping_routed",
@@ -373,13 +419,21 @@ impl Host {
                 }
                 anyhow::Ok(())
             };
-            if work.await.is_err() && !cancellation.is_cancelled() {
+            let result = work.await;
+            let stopping = cancellation.is_cancelled();
+            drop(intake_guard);
+            if let Err(error) = result
+                && !stopping
+            {
+                if let Some(metrics) = metrics {
+                    metrics.stopped(failure_stage, &error);
+                }
                 // Provider error messages can quote the evidence being routed.
                 tracing::warn!(%root, "Guardian housekeeping stopped");
             }
         });
         thread.insert(RootWorker {
-            shadow: self.shadow,
+            shadow,
             wake,
             lifetime,
             reader,
@@ -400,9 +454,12 @@ impl ThreadLifecycleContributor<Config> for Host {
             && !input.session_source.is_internal()
             && input.thread_store.level_id() == input.session_store.level_id()
         {
-            if self.shadow {
+            if matches!(*self.roots, Roots::Shadow(_)) {
                 // Observe settings changes even before the root is ready.
                 input.thread_store.insert(shadow::Enrollment::default());
+                if let Some(metrics) = input.extension_metrics {
+                    input.thread_store.insert(ShadowMetrics(metrics));
+                }
             } else {
                 // Only authoritative GV3 needs evidence writes to survive interruption.
                 input.thread_store.insert(PreserveReviewWrites);
@@ -437,7 +494,11 @@ impl ThreadLifecycleContributor<Config> for Host {
                 return;
             };
             let identity = shadow::Actor { root, actor, path };
-            if self.shadow {
+            let Roots::Live {
+                settings,
+                deliveries,
+            } = self.roots.as_ref()
+            else {
                 // Only the root supplies history. Children can inherit context and share its board.
                 if actor == root
                     && (input.history_mode
@@ -449,10 +510,15 @@ impl ThreadLifecycleContributor<Config> for Host {
                 input.thread_store.insert(identity);
                 self.start_shadow_if_needed(input.thread_store);
                 return;
-            }
-            let tree = self.tree_delivery(root);
+            };
+            let tree = Self::tree_delivery(deliveries, root);
             // The authoritative reviewer must stay attached even if intake fails.
-            let reviewer = self.reviewer(&identity, &tree, tree.stop.child_token());
+            let reviewer = self.reviewer(
+                &identity,
+                &tree,
+                &settings.retrieval,
+                tree.stop.child_token(),
+            );
             let attached: Arc<dyn codex_core::guardian_review::AttachedReviewer> = reviewer.clone();
             input.thread_store.insert_arc(Arc::clone(&reviewer));
             input.thread_store.insert(attached);
@@ -460,7 +526,17 @@ impl ThreadLifecycleContributor<Config> for Host {
                 return;
             }
             let start = IntakeStart::Initial(input.history_mode, input.history_initialization);
-            if let Err(error) = self.activate(root, &tree, input.thread_store, start).await {
+            if let Err(error) = self
+                .activate(
+                    root,
+                    &tree,
+                    input.thread_store,
+                    start,
+                    settings,
+                    /*shadow_root*/ None,
+                )
+                .await
+            {
                 tracing::warn!(%root, error = %error, "Guardian intake unavailable");
                 return;
             }
@@ -481,7 +557,7 @@ impl ThreadLifecycleContributor<Config> for Host {
             }
             input.thread_store.remove::<ShadowReviewer>();
             if let Some(actor) = input.thread_store.remove::<ActorReviewer>() {
-                actor.shutdown().await;
+                actor.shutdown(crate::actor::Shutdown::ThreadStop).await;
             }
             if let Some(worker) = input.thread_store.remove::<RootWorker>() {
                 worker.lifetime.cancellation.cancel();
@@ -516,6 +592,9 @@ impl TurnLifecycleContributor for Host {
     }
 
     fn on_turn_abort<'a>(&'a self, input: TurnAbortInput<'a>) -> ExtensionFuture<'a, ()> {
+        if input.thread_store.get::<shadow::Actor>().is_some() {
+            ShadowReviewer::cancel_for_turn(input.turn_store);
+        }
         wake_worker(input.thread_store);
         Box::pin(std::future::ready(()))
     }

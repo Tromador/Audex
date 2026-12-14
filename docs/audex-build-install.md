@@ -20,7 +20,7 @@ cargo install --locked cargo-nextest
 
 Scope Cargo operations to the packages under development. An unscoped workspace build/check can pull in unrelated ALSA, GLib/GStreamer and V8 dependencies. The CLI-only build does not require the code-mode host, but a complete package and the native tool-availability tests do.
 
-The code-mode host requires the Codex-built V8 archive and generated Rust bindings for the version resolved in Cargo.lock, the target and the ptrcomp_sandbox_release profile. Use the existing packaging helper to obtain both inputs and authenticate the release checksums against the repository's pinned manifest. From the repository root, in a Bash shell:
+The code-mode host requires the Codex-built V8 archive and generated Rust bindings for the version resolved in Cargo.lock, the target and the ptrcomp_sandbox_release profile. Use the Audex acquisition helper to obtain both inputs and authenticate the release checksums against the repository's pinned manifest. From the repository root, in a Bash shell:
 
 ```bash
 export AUDEX_BUILD_ROOT="$HOME/scratch/Audex"
@@ -30,7 +30,7 @@ V8_INPUTS=$(CODEX_REPO_ROOT="$PWD" PYTHONPATH="$PWD/scripts" python3 -c '
 import os
 from pathlib import Path
 from codex_package.targets import TARGET_SPECS
-from codex_package.v8 import fetch_codex_v8_artifacts
+from codex_package.audex_v8 import fetch_codex_v8_artifacts
 
 pair = fetch_codex_v8_artifacts(
     TARGET_SPECS["x86_64-unknown-linux-gnu"],
@@ -42,7 +42,7 @@ print(pair.archive.parent)
     RUSTY_V8_SRC_BINDING_PATH="$V8_INPUTS/src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs"
 ```
 
-The helper downloads missing inputs and verifies cached inputs. It resolves the version from Cargo.lock, so the acquisition command does not need editing on V8 version changes. Do not substitute a musl archive for the GNU target. Both environment overrides must be set together. Keep them available in the shell for the code-mode host build and release packaging; reuse a verified cache if available.
+The helper downloads missing inputs and verifies cached inputs. It resolves the version from Cargo.lock, so the acquisition command does not need editing on V8 version changes. Do not substitute a musl archive for the GNU target. Both environment overrides must be set together. Keep them available in the shell for the code-mode host build and release packaging; reuse a verified cache if available. With both overrides set, Cargo links these inputs and no V8 build tooling runs.
 
 ### Regression test environment
 
@@ -140,7 +140,7 @@ CODEX_REPO_ROOT="$PWD" python3 scripts/build_codex_package.py \
 "$build/production-package/bin/audex" --version
 ```
 
-This is the package-builder entry point used by the just recipe, without requiring just to be installed. Source packaging uses locked, offline Cargo resolution; dependencies must already be cached. The selected V8 artifacts must be available locally. Add --force only when intentionally replacing the scratch package at that destination.
+This is the package-builder entry point used by the just recipe, without requiring just to be installed. Source packaging uses locked, offline Cargo resolution; dependencies must already be cached. When it builds the code-mode host, both V8 overrides must name local files; otherwise the builder stops before running Cargo or any V8 build. Supplying `--code-mode-host-bin` needs no V8 inputs. Add --force only when intentionally replacing the scratch package at that destination.
 
 Check the executable's version against Cargo.toml before deploying. Follow the [operator handbook](audex-production-operator-handbook.md#build-and-update-on-linuxwsl) for the current standalone and managed daemon layout. Building the candidate does not establish interactive acceptance.
 
@@ -199,7 +199,7 @@ export AUDEX_PACKAGE_STAGE="/path/to/audex-build/package-$AUDEX_SOURCE_REV"
 )
 ```
 
-`just assemble-audex-package` is the same package-builder entry point with `--variant audex` supplied. Audex packaging requires an explicit local ripgrep executable. Its source builds use locked, offline Cargo resolution and refuse missing cached V8 inputs rather than download them.
+`just assemble-audex-package` is the same package-builder entry point with `--variant audex` supplied. Audex packaging requires an explicit local ripgrep executable. Its source builds use locked, offline Cargo resolution. A code-mode host build refuses to start without both local V8 inputs rather than download or build V8.
 
 An already built, verified companion can be supplied explicitly with the builder's `--code-mode-host-bin`, `--exec-server-bin` or `--bwrap-bin` option. Record its provenance and checksum. That is package assembly with a prebuilt input, not evidence that the companion was freshly built from the selected revision.
 

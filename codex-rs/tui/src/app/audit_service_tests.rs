@@ -7,9 +7,11 @@ pub(super) fn completed_fixture() -> AuditRun {
 async fn automatic_comparison_waits_for_the_active_turn_and_preserves_the_draft() {
     let (mut app, _events, mut ops) = crate::app::tests::make_test_app_with_channels().await;
     let thread = ThreadId::new();
-    app.active_thread_id = Some(thread);
-    app.primary_thread_id = Some(thread);
-    app.chat_widget
+    app.bind_thread_view(Some(thread));
+    app.bind_task_root(thread);
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .handle_thread_session(crate::app::tests::test_thread_session(
             thread,
             app.config.cwd.to_path_buf(),
@@ -56,9 +58,11 @@ async fn audit_completion_preserves_pending_question_answer_and_normal_queue_ord
             let (mut app, _events, mut ops) =
                 crate::app::tests::make_test_app_with_channels().await;
             let thread = ThreadId::new();
-            app.active_thread_id = Some(thread);
-            app.primary_thread_id = Some(thread);
-            app.chat_widget
+            app.bind_thread_view(Some(thread));
+            app.bind_task_root(thread);
+            app.thread_views
+                .current_mut()
+                .chat_widget
                 .handle_thread_session(crate::app::tests::test_thread_session(
                     thread,
                     app.config.cwd.to_path_buf(),
@@ -175,9 +179,11 @@ async fn completion_policy_summary_failed_reviewers_and_no_duplicate_comparison(
     for completed in 0..=2 {
         let (mut app, mut events, mut ops) = crate::app::tests::make_test_app_with_channels().await;
         let thread = ThreadId::new();
-        app.active_thread_id = Some(thread);
-        app.primary_thread_id = Some(thread);
-        app.chat_widget
+        app.bind_thread_view(Some(thread));
+        app.bind_task_root(thread);
+        app.thread_views
+            .current_mut()
+            .chat_widget
             .handle_thread_session(crate::app::tests::test_thread_session(
                 thread,
                 app.config.cwd.to_path_buf(),
@@ -270,9 +276,11 @@ async fn automatic_comparison_sends_full_evidence_only_as_additional_context() {
     use codex_app_server_protocol::ClientRequest;
     let (mut app, _events, mut ops) = crate::app::tests::make_test_app_with_channels().await;
     let thread = ThreadId::new();
-    app.active_thread_id = Some(thread);
-    app.primary_thread_id = Some(thread);
-    app.chat_widget
+    app.bind_thread_view(Some(thread));
+    app.bind_task_root(thread);
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .handle_thread_session(crate::app::tests::test_thread_session(
             thread,
             app.config.cwd.to_path_buf(),
@@ -442,9 +450,11 @@ async fn deleted_audit_comparison_is_skipped_without_losing_the_operator_draft()
     use codex_app_server_client::{AppServerClient, CloudClient};
     let (mut app, _events, mut ops) = crate::app::tests::make_test_app_with_channels().await;
     let thread = ThreadId::new();
-    app.active_thread_id = Some(thread);
-    app.primary_thread_id = Some(thread);
-    app.chat_widget
+    app.bind_thread_view(Some(thread));
+    app.bind_task_root(thread);
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .handle_thread_session(crate::app::tests::test_thread_session(
             thread,
             app.config.cwd.to_path_buf(),
@@ -489,7 +499,7 @@ async fn deleted_audit_comparison_is_skipped_without_losing_the_operator_draft()
 async fn background_completion_waits_then_queues_only_one_synthesis_on_return() {
     let (mut app, mut events, mut ops) = crate::app::tests::make_test_app_with_channels().await;
     let thread = ThreadId::new();
-    app.active_thread_id = Some(ThreadId::new());
+    app.bind_thread_view(Some(ThreadId::new()));
     let run = completed_fixture();
     app.audits
         .awaiting_comparison
@@ -503,9 +513,11 @@ async fn background_completion_waits_then_queues_only_one_synthesis_on_return() 
     );
     assert!(ops.try_recv().is_err());
     assert_eq!(app.audits.ready_comparisons[&thread].len(), 1);
-    app.active_thread_id = Some(thread);
-    app.primary_thread_id = Some(thread);
-    app.chat_widget
+    app.bind_thread_view(Some(thread));
+    app.bind_task_root(thread);
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .handle_thread_session(crate::app::tests::test_thread_session(
             thread,
             app.config.cwd.to_path_buf(),
@@ -551,9 +563,11 @@ async fn direct_audit_reports_stay_with_their_thread_and_preserve_markdown() {
     let (mut app, mut events, mut ops) = crate::app::tests::make_test_app_with_channels().await;
     let visible = ThreadId::new();
     let background = ThreadId::new();
-    app.active_thread_id = Some(visible);
-    app.primary_thread_id = Some(visible);
-    app.chat_widget
+    app.bind_thread_view(Some(visible));
+    app.bind_task_root(visible);
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .handle_thread_session(crate::app::tests::test_thread_session(
             visible,
             app.config.cwd.to_path_buf(),
@@ -574,7 +588,10 @@ async fn direct_audit_reports_stay_with_their_thread_and_preserve_markdown() {
         "background reports cannot leak into the displayed thread"
     );
     let buffered = {
-        let mut store = app.thread_event_channels[&background].store.lock().await;
+        let mut store = app.threads.thread_event_channels[&background]
+            .store
+            .lock()
+            .await;
         store.rebase_buffer_after_session_refresh();
         assert_eq!(store.buffer.len(), 1);
         store.buffer.back().unwrap().clone()
@@ -585,7 +602,7 @@ async fn direct_audit_reports_stay_with_their_thread_and_preserve_markdown() {
             &mut refreshed
         )
     );
-    app.active_thread_id = Some(background);
+    app.bind_thread_view(Some(background));
     app.handle_thread_event_replay(buffered);
     let cells = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {

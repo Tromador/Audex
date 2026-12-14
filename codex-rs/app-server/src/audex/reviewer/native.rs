@@ -236,6 +236,7 @@ pub(in crate::audex) async fn prepare(
     }
     options.thread_extension_init.insert(ToolPolicy {
         allowed_tools: Some(allowed_tools),
+        dynamic_tools_only: false,
         require_managed_sandbox: true,
         require_unified_exec: true,
         expose_additional_permissions: false,

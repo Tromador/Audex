@@ -33,6 +33,7 @@ use crate::context::world_state::AdditionalContextState;
 use crate::state::ActiveTurn;
 use crate::state::TurnState;
 use crate::tasks::RegularTask;
+use codex_extension_api::NativeRealtimeOrigin;
 use codex_features::Feature;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
@@ -159,6 +160,7 @@ impl PreparedTurnInputSettings {
         kind: TurnStartKind,
     ) -> CodexResult<Option<Arc<TurnContext>>> {
         let TurnStartOptions {
+            client_turn_id,
             inferred_workspace_kind,
             turn_trigger,
             final_output_json_schema,
@@ -187,6 +189,7 @@ impl PreparedTurnInputSettings {
         updates.service_tier_for_turn = service_tier;
 
         let options = NewTurnContextOptions {
+            client_turn_id,
             direct_only_tool_namespaces,
             final_output_json_schema,
             prompt_cache_ttl,
@@ -214,6 +217,11 @@ impl PreparedTurnInputSettings {
         let Some((turn_context, settings_snapshot)) = turn_context else {
             return Ok(None);
         };
+        if kind == TurnStartKind::Recovery {
+            // Recovered prompts are already in model history, but their live provenance
+            // cannot be renewed. A later steer must not reinterpret the recovered input.
+            super::InputOrigin::UNKNOWN.record(&turn_context);
+        }
         turn_context
             .turn_metadata_state
             .update_responsesapi_client_metadata(ResponsesApiClientMetadataUpdate {
@@ -263,37 +271,28 @@ impl PreparedTurnInputSettings {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn handle(
     session: &Arc<Session>,
     request: impl Into<WithTurnExtensionData<TurnInputRequest>>,
     mode: TurnInputMode,
     submission_id: String,
 ) -> CodexResult<TurnInputSubmission> {
-    handle_inner(
+    admit(
         session,
+        &tracing::Span::none(),
         request.into(),
         mode,
         submission_id,
-        /*realtime_handoff_id*/ None,
+        /*realtime_admission*/ None,
     )
     .await
 }
 
-pub(super) async fn handle_realtime_handoff(
-    session: &Arc<Session>,
-    request: TurnInputRequest,
-    mode: TurnInputMode,
-    submission_id: String,
-    handoff_id: uuid::Uuid,
-) -> CodexResult<TurnInputSubmission> {
-    handle_inner(
-        session,
-        request.into(),
-        mode,
-        submission_id,
-        Some(handoff_id),
-    )
-    .await
+#[derive(Clone, Copy)]
+pub(super) struct RealtimeAdmission<'a> {
+    pub(super) handoff_id: Option<uuid::Uuid>,
+    pub(super) media_call_id: Option<&'a str>,
 }
 
 #[tracing::instrument(
@@ -302,12 +301,13 @@ pub(super) async fn handle_realtime_handoff(
     skip_all,
     fields(conversation.id = %session.thread_id, turn.id)
 )]
-async fn handle_inner(
+pub(super) async fn admit(
     session: &Arc<Session>,
+    dispatch_span: &tracing::Span,
     mut request: WithTurnExtensionData<TurnInputRequest>,
     mode: TurnInputMode,
     submission_id: String,
-    realtime_handoff_id: Option<uuid::Uuid>,
+    realtime_admission: Option<RealtimeAdmission<'_>>,
 ) -> CodexResult<TurnInputSubmission> {
     session.conversation.check_history_recovery()?;
     let goal_daybreak = request
@@ -320,12 +320,9 @@ async fn handle_inner(
         request.turn_extension_init = None;
     }
     if request.request.start.service_tier.is_some()
-        && crate::agent::host::host_child_uses_shared_service_tier(session)
+        && let Some(reason) = crate::agent::host::service_tier_override_rejection(session)
     {
-        return Err(CodexErr::InvalidRequest(
-            "per-turn service tier overrides are unavailable for a child using the shared service tier"
-                .into(),
-        ));
+        return Err(CodexErr::InvalidRequest(reason.into()));
     }
     if let SubmittedTurnInput::ResponseItem(item)
     | SubmittedTurnInput::AnnotatedResponseItem(AnnotatedResponseItem { item, .. }) =
@@ -350,7 +347,14 @@ async fn handle_inner(
     }
     let result = match mode {
         TurnInputMode::StartOrSteer => {
-            start_or_steer(session, request, submission_id, realtime_handoff_id).await
+            start_or_steer(
+                session,
+                dispatch_span,
+                request,
+                submission_id,
+                realtime_admission,
+            )
+            .await
         }
         TurnInputMode::StartIfIdle => {
             let kind = match &request.request.input {
@@ -368,7 +372,7 @@ async fn handle_inner(
                 submission_id,
                 kind,
                 /*expected_previous_turn_id*/ None,
-                realtime_handoff_id,
+                realtime_admission,
                 None,
                 goal_daybreak.filter(|_| kind == TurnStartKind::Automatic),
             )
@@ -380,7 +384,9 @@ async fn handle_inner(
             let mut request = request;
             match &request.request.input {
                 SubmittedTurnInput::ResponseItem(_)
-                | SubmittedTurnInput::AnnotatedResponseItem(_) => {}
+                | SubmittedTurnInput::AnnotatedResponseItem(_) => {
+                    request.request.start.client_turn_id = None;
+                }
                 SubmittedTurnInput::UserInput { content, .. } if content.is_empty() => {
                     request.request.start = session.agent_message_wake_options().await;
                 }
@@ -398,7 +404,7 @@ async fn handle_inner(
                 submission_id,
                 TurnStartKind::Recovery,
                 Some(expected_previous_turn_id),
-                realtime_handoff_id,
+                realtime_admission,
                 None,
                 /*goal_daybreak*/ None,
             )
@@ -407,15 +413,16 @@ async fn handle_inner(
         TurnInputMode::Steer { expected_turn_id } => {
             steer(
                 session,
+                dispatch_span,
                 request,
                 expected_turn_id,
                 submission_id,
-                realtime_handoff_id,
+                realtime_admission,
             )
             .await
         }
     };
-    // Link this request's trace to the accepted turn, which may have an older trace.
+    // Record the turn ID on the input span, including when it starts a new turn.
     if let Ok(
         TurnInputSubmission::Started { turn_id, .. } | TurnInputSubmission::Steered { turn_id, .. },
     ) = &result
@@ -454,7 +461,7 @@ pub(super) async fn handle_recovery(
         submission_id,
         TurnStartKind::Recovery,
         /*expected_previous_turn_id*/ None,
-        /*realtime_handoff_id*/ None,
+        /*realtime_admission*/ None,
         None,
         /*goal_daybreak*/ None,
     )
@@ -477,7 +484,7 @@ pub(super) async fn handle_external(
         submission_id,
         TurnStartKind::User,
         None,
-        /*realtime_handoff_id*/ None,
+        /*realtime_admission*/ None,
         Some(crate::tasks::external_conversation::ExternalConversationTask::new(execution)),
         /*goal_daybreak*/ None,
     )
@@ -486,7 +493,7 @@ pub(super) async fn handle_external(
 
 fn user_input_metadata(
     request: &mut TurnInputRequest,
-    realtime_handoff_id: Option<uuid::Uuid>,
+    realtime_admission: Option<RealtimeAdmission<'_>>,
 ) -> UserInputMetadata {
     const DICTATION_KEY: &str = "codex_app_used_dictation";
     // Capture provenance on this input before applying mutable turn metadata.
@@ -499,21 +506,30 @@ fn user_input_metadata(
         .patch
         .as_mut()
         .and_then(|map| map.remove(DICTATION_KEY));
+    let native_realtime_origin = match realtime_admission {
+        Some(admission) => super::input_origin::voice_origin(admission.media_call_id),
+        None if request.start.turn_trigger.as_deref() == Some("realtime") => {
+            NativeRealtimeOrigin::Ambiguous
+        }
+        None => NativeRealtimeOrigin::Typed,
+    };
     UserInputMetadata {
+        native_realtime_origin,
         used_dictation: patch.or(replacement).and_then(|value| value.parse().ok()),
         origin: UserInputOrigin::from_turn_trigger(request.start.turn_trigger.as_deref()),
         response_item_uuid: request.user_item_uuid,
-        realtime_handoff_id,
+        realtime_handoff_id: realtime_admission.and_then(|admission| admission.handoff_id),
         extension_data: request.user_input_extension_data.clone(),
         ..Default::default()
     }
 }
 
-pub(super) async fn start_or_steer(
+async fn start_or_steer(
     session: &Arc<Session>,
+    dispatch_span: &tracing::Span,
     request: WithTurnExtensionData<TurnInputRequest>,
     submission_id: String,
-    realtime_handoff_id: Option<uuid::Uuid>,
+    realtime_admission: Option<RealtimeAdmission<'_>>,
 ) -> CodexResult<TurnInputSubmission> {
     if matches!(
         request.request.input,
@@ -525,7 +541,7 @@ pub(super) async fn start_or_steer(
         mut request,
         turn_extension_init,
     } = request;
-    let input_metadata = user_input_metadata(&mut request, realtime_handoff_id);
+    let input_metadata = user_input_metadata(&mut request, realtime_admission);
     let TurnInputRequest {
         mut input,
         thread_settings,
@@ -563,6 +579,7 @@ pub(super) async fn start_or_steer(
     let sender_messages = capture_sender_user_messages(session, &mut input).await;
     match session
         .steer_input(
+            dispatch_span,
             &mut input,
             sender_messages.as_ref(),
             &mut additional_context,
@@ -651,7 +668,7 @@ async fn start_if_idle(
     submission_id: String,
     kind: TurnStartKind,
     expected_previous_turn_id: Option<String>,
-    realtime_handoff_id: Option<uuid::Uuid>,
+    realtime_admission: Option<RealtimeAdmission<'_>>,
     external: Option<crate::tasks::external_conversation::ExternalConversationTask>,
     goal_daybreak: Option<Arc<GoalDaybreakAdmission>>,
 ) -> CodexResult<TurnInputSubmission> {
@@ -659,7 +676,7 @@ async fn start_if_idle(
         mut request,
         turn_extension_init,
     } = request;
-    let input_metadata = user_input_metadata(&mut request, realtime_handoff_id);
+    let input_metadata = user_input_metadata(&mut request, realtime_admission);
     let TurnInputRequest {
         mut input,
         thread_settings,
@@ -735,7 +752,7 @@ async fn start_if_idle(
     };
 
     if session.input_queue.has_trigger_turn_mailbox_items().await {
-        session.clear_reserved_idle_turn(&turn_state).await;
+        session.clear_taskless_turn(&turn_state).await;
         session.maybe_start_turn_for_pending_work().await;
         return Ok(TurnInputSubmission::NotSubmitted {
             reason: NotSubmittedReason::PendingTriggerTurn,
@@ -754,7 +771,7 @@ async fn start_if_idle(
     {
         Ok(settings) => settings,
         Err(error) => {
-            session.clear_reserved_idle_turn(&turn_state).await;
+            session.clear_taskless_turn(&turn_state).await;
             return Err(error);
         }
     };
@@ -765,13 +782,13 @@ async fn start_if_idle(
     {
         Ok(Some(turn_context)) => turn_context,
         Ok(None) => {
-            session.clear_reserved_idle_turn(&turn_state).await;
+            session.clear_taskless_turn(&turn_state).await;
             return Ok(TurnInputSubmission::NotSubmitted {
                 reason: NotSubmittedReason::PlanMode,
             });
         }
         Err(error) => {
-            session.clear_reserved_idle_turn(&turn_state).await;
+            session.clear_taskless_turn(&turn_state).await;
             return Err(error);
         }
     };
@@ -828,26 +845,34 @@ async fn start_if_idle(
         turn_context.extension_data.insert(context);
     }
     if let Some(task) = external {
-        Ok(session.start_task(turn_context, task_input, task).await)
+        Ok(session
+            .register_task(turn_context, task_input, task, Some(&turn_state))
+            .await)
     } else {
         Ok(session
-            .start_task(turn_context, task_input, RegularTask::new())
+            .register_task(
+                turn_context,
+                task_input,
+                RegularTask::new(),
+                Some(&turn_state),
+            )
             .await)
     }
 }
 
 async fn steer(
     session: &Arc<Session>,
+    dispatch_span: &tracing::Span,
     request: WithTurnExtensionData<TurnInputRequest>,
     expected_turn_id: String,
     submission_id: String,
-    realtime_handoff_id: Option<uuid::Uuid>,
+    realtime_admission: Option<RealtimeAdmission<'_>>,
 ) -> CodexResult<TurnInputSubmission> {
     let WithTurnExtensionData {
         mut request,
         turn_extension_init,
     } = request;
-    let input_metadata = user_input_metadata(&mut request, realtime_handoff_id);
+    let input_metadata = user_input_metadata(&mut request, realtime_admission);
     let TurnInputRequest {
         mut input,
         thread_settings,
@@ -872,6 +897,7 @@ async fn steer(
     .await?;
     match session
         .steer_input(
+            dispatch_span,
             &mut input,
             /*sender_messages*/ None,
             &mut additional_context,
@@ -957,7 +983,8 @@ impl Session {
         if active_turn.is_some() || self.turn_starts_closed() {
             return None;
         }
-        if !self.input_queue.has_pending_mailbox_items().await {
+        let from_recorded_mail = !self.input_queue.has_pending_mailbox_items().await;
+        if from_recorded_mail {
             let mut state = self.state.lock().await;
             // An intervening turn may already have sampled the durable injection.
             if state.pending_recorded_mail_sequence == 0
@@ -981,8 +1008,8 @@ impl Session {
             tracing::debug!(%error, "rollout budget stopped a pending-work wake");
             return None;
         }
-        // Explicit follow-ups and native child results finish already-admitted work.
-        // Injected mail has no terminal-result receipt and still respects drain.
+        // Explicit follow-ups and terminal child results finish already-admitted work.
+        // Ordinary messages still need admission, even when their writes are tracked.
         let admission = if has_trigger_turn
             || self
                 .input_queue
@@ -993,7 +1020,10 @@ impl Session {
         } else {
             Some(self.services.extensions.admit_turn_start()?)
         };
-        let active_turn = active_turn.get_or_insert_with(ActiveTurn::default);
+        let active_turn = active_turn.insert(ActiveTurn {
+            from_recorded_mail,
+            ..Default::default()
+        });
         let previous_options = if has_trigger_turn {
             Default::default()
         } else {
@@ -1067,13 +1097,19 @@ impl Session {
             && TurnStartKind::Automatic.permits_mode(config.step_settings.collaboration_mode.mode)
     }
 
-    async fn clear_reserved_idle_turn(&self, turn_state: &Arc<tokio::sync::Mutex<TurnState>>) {
+    pub(crate) async fn clear_taskless_turn(
+        &self,
+        turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
+    ) -> bool {
         let mut active_turn_guard = self.active_turn.lock().await;
         if let Some(active_turn) = active_turn_guard.as_ref()
             && active_turn.task.is_none()
             && Arc::ptr_eq(&active_turn.turn_state, turn_state)
         {
             *active_turn_guard = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1090,6 +1126,7 @@ impl Session {
     )]
     async fn steer_input(
         &self,
+        dispatch_span: &tracing::Span,
         input: &mut SubmittedTurnInput,
         sender_messages: Option<&GuardianSenderMessages>,
         additional_context: &mut Option<BTreeMap<String, AdditionalContextEntry>>,
@@ -1198,15 +1235,30 @@ impl Session {
         };
         self.bind_realtime_handoffs_to_turn(std::slice::from_ref(&input), active_turn_id)
             .await;
-        self.input_queue
-            .extend_pending_input_and_notify_for_turn_state(
-                active_turn.turn_state.as_ref(),
+        let user_steer =
+            matches!(&input, TurnInput::UserInput { metadata, .. } if metadata.origin.is_user());
+        {
+            // Keep the steer and its delivery hold in the same batch, even if
+            // verification opens after the message arrives.
+            let mut state = active_turn.turn_state.lock().await;
+            self.input_queue.enqueue_and_notify(
+                &mut state,
                 vec![InputQueueEntry {
                     input,
                     additional_context: additional_context.take().map(SubmittedAdditionalContext),
                 }],
-            )
-            .await;
+            );
+            if user_steer {
+                state.pending_input.queued_steer = Some(
+                    self.services
+                        .elicitations
+                        .on_user_steer(&active_task.turn_context.retained_prompts),
+                );
+            }
+        }
+        if let Some(link) = active_task.span_link.clone() {
+            link.add_to(dispatch_span);
+        }
         Ok((
             active_turn_id.clone(),
             active_task.turn_context.root_turn_id(),

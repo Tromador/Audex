@@ -182,11 +182,16 @@ async fn origin_thread_is_retained_without_a_conversation_reviewer() -> Result<(
     let origin = uuid::Uuid::new_v4().to_string();
     let source = f.home.path().join("example.rs");
     std::fs::write(&source, "example")?;
-    let started = f.request("audit/start", json!({
-        "input":{"type":"paths","paths":[source]},
-        "cwd":f.home.path(),"brief":"brief","originThreadId":origin,
-        "reviewers":[{"route":"native","model":"good"}]
-    })).await?;
+    let started = f
+        .request(
+            "audit/start",
+            json!({
+                "input":{"type":"paths","paths":[source]},
+                "cwd":f.home.path(),"brief":"brief","originThreadId":origin,
+                "reviewers":[{"route":"native","model":"good"}]
+            }),
+        )
+        .await?;
     let id = started["run"]["runId"].as_str().context("run id")?;
     assert_eq!(started["run"]["originThreadId"], origin);
     f.wait(id).await?;

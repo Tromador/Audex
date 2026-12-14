@@ -21,7 +21,6 @@ use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::turn_input::CyberAccessProgram;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use color_eyre::eyre::Report;
 
 use crate::app_command::AppCommand;
@@ -38,11 +37,10 @@ use super::UnsupportedLegacyPermissionProfile;
 // Both conventional transports return this before the request reaches its handler.
 const JSONRPC_SERVER_OVERLOADED: i64 = -32001;
 
-pub(crate) struct TurnStartSettings<'a> {
+pub(crate) struct TurnStartSettings {
     pub(crate) approval_policy: Option<AskForApproval>,
     pub(crate) approvals_reviewer: Option<ApprovalsReviewer>,
     pub(crate) permissions: TurnPermissionsOverride,
-    pub(crate) workspace_roots: &'a [AbsolutePathBuf],
 }
 
 pub(crate) enum UserMessageAdmission {
@@ -117,16 +115,12 @@ impl PendingCloudTurnSettings {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn model(&self, thread_id: ThreadId) -> Option<String> {
-        self.lock()
-            .get(&thread_id)?
-            .model
-            .as_ref()
-            .map(|selection| selection.model.clone())
+    pub(crate) fn model(&self, thread_id: ThreadId) -> Option<CloudModelSelection> {
+        self.lock().get(&thread_id)?.model.clone()
     }
 }
 
-fn same_cloud_speed(first: &str, second: &str) -> bool {
+pub(crate) fn same_cloud_speed(first: &str, second: &str) -> bool {
     first == second || matches!((first, second), ("fast", "priority") | ("priority", "fast"))
 }
 
@@ -195,7 +189,7 @@ impl AppServerSession {
         Some(selected)
     }
 
-    pub(crate) async fn submit_user_message<'a>(
+    pub(crate) async fn submit_user_message(
         &mut self,
         thread_id: ThreadId,
         op: &AppCommand,
@@ -203,7 +197,7 @@ impl AppServerSession {
         active_turn: &mut Option<String>,
         additional_context: Option<HashMap<String, AdditionalContextEntry>>,
         preflight: impl FnOnce(&str) -> Result<Option<CyberAccessProgram>, String>,
-        start_settings: impl FnOnce() -> TurnStartSettings<'a>,
+        start_settings: impl FnOnce() -> TurnStartSettings,
     ) -> Result<(UserMessageAdmission, Option<CloudTurnSettings>), UserMessageSubmissionFailure>
     {
         let AppCommand::UserTurn {
@@ -288,6 +282,15 @@ impl AppServerSession {
             .and_then(|selection| selection.model.as_ref())
             .map_or(model.as_str(), |selection| selection.model.as_str());
         let program = preflight(selected_model).map_err(UserMessageSubmissionFailure::Preflight)?;
+        // Navigation can run before the event loop consumes the start notification.
+        let mut admitted_id = |turn: codex_app_server_protocol::Turn| {
+            if turn.status == codex_app_server_protocol::TurnStatus::InProgress
+                && !turn.id.is_empty()
+            {
+                *active_turn = Some(turn.id.clone());
+            }
+            turn.id
+        };
         let take_selection = |session: &mut Self| {
             selection.as_ref()?;
             let settings = session.cloud_turn_settings.lock().remove(&thread_id);
@@ -312,11 +315,11 @@ impl AppServerSession {
             let result = handle.submit_user_message(params).await;
             let admission = match result {
                 Ok(CloudUserMessageReceipt::Started(turn)) => {
-                    Ok(UserMessageAdmission::Started(turn.id))
+                    Ok(UserMessageAdmission::Started(admitted_id(turn)))
                 }
                 // A successful steer saves these settings for subsequent starts.
                 Ok(CloudUserMessageReceipt::Steered(turn)) => {
-                    Ok(UserMessageAdmission::Steered(turn.id))
+                    Ok(UserMessageAdmission::Steered(admitted_id(turn)))
                 }
                 Ok(CloudUserMessageReceipt::Duplicate { .. }) => {
                     return Ok((UserMessageAdmission::Duplicate, None));
@@ -347,7 +350,6 @@ impl AppServerSession {
             settings.approval_policy,
             settings.approvals_reviewer,
             settings.permissions,
-            settings.workspace_roots,
             model.to_string(),
             effort.clone(),
             *summary,
@@ -359,7 +361,7 @@ impl AppServerSession {
         )
         .await
         .map(|response| {
-            let admission = UserMessageAdmission::StartResponse(response.turn.id);
+            let admission = UserMessageAdmission::StartResponse(admitted_id(response.turn));
             (admission, take_selection(self))
         })
         .map_err(

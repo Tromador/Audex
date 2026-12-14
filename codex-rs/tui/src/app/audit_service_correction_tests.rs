@@ -13,9 +13,11 @@ fn session(cloud: CloudClient) -> AppServerSession {
 }
 
 fn display(app: &mut App, thread: ThreadId) {
-    app.active_thread_id = Some(thread);
-    app.primary_thread_id = Some(thread);
-    app.chat_widget
+    app.bind_thread_view(Some(thread));
+    app.bind_task_root(thread);
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .handle_thread_session(crate::app::tests::test_thread_session(
             thread,
             app.config.cwd.to_path_buf(),
@@ -412,6 +414,8 @@ async fn partial_audit_proceed_displays_retained_findings_and_retry_still_compar
                 .contains("reviewer-2 (native:fixture) — interrupted")
     );
     app.enqueue_audit_report(thread_id, report).await;
+    let event = app.pop_active_thread_event().unwrap();
+    app.handle_thread_event_now(event);
     assert!(
         history(&mut events)
             .iter()
