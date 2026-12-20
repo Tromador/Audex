@@ -397,7 +397,8 @@ impl ChatWidget {
 
         const REVIEW_STEER_UNAVAILABLE_MESSAGE: &str = "Steer messages aren't supported during /review. Press Ctrl+C now to cancel the review.";
 
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
+        let interrupt = self.chat_keymap.interrupt_turn.is_pressed(key_event);
+        if interrupt
             && self.review.is_review_mode
             && (!self.input_queue.pending_steers.is_empty()
                 || !self.input_queue.rejected_steers_queue.is_empty())
@@ -409,16 +410,23 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
-            && (!self.input_queue.pending_steers.is_empty()
-                || self
-                    .cloud_steer_turns()
-                    .any(|turn| Some(turn) == self.last_turn_id()))
+        let pending = &self.input_queue.pending_steers;
+        let retry_queued = interrupt
+            && self
+                .input_queue
+                .queued_user_messages
+                .iter()
+                .filter_map(QueuedUserMessage::steer_turn_id)
+                .any(|turn| Some(turn) == self.last_turn_id());
+        if interrupt
+            && (!pending.is_empty() || retry_queued)
             && self.bottom_pane.is_task_running()
             && self.bottom_pane.no_modal_or_popup_active()
             && !self.should_handle_vim_insert_escape(key_event)
         {
-            self.input_queue.submit_pending_steers_after_interrupt = true;
+            // Esc still stops the turn when the only steer is waiting for a receipt.
+            self.input_queue.submit_pending_steers_after_interrupt =
+                retry_queued || pending.iter().any(|steer| !steer.needs_confirmation);
             if self.submit_op(AppCommand::interrupt()) {
                 self.pause_active_goal_for_interrupt();
             } else {
@@ -574,6 +582,10 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    pub(crate) fn take_active_view(&mut self, view_id: &str) -> Option<Box<dyn BottomPaneView>> {
+        self.bottom_pane.take_active_view(view_id)
+    }
+
     pub(crate) fn replace_bottom_pane_view_if_present(
         &mut self,
         view_id: &'static str,
@@ -603,8 +615,17 @@ impl ChatWidget {
         self.bottom_pane.shortcut_overlay_visible()
     }
 
-    pub(crate) fn handle_shortcut_view_key(&mut self, key: KeyEvent) -> bool {
-        self.bottom_pane.handle_shortcut_view_key(key)
+    pub(crate) fn shortcut_guide_is_keyboard(&self) -> bool {
+        self.bottom_pane.shortcut_guide_is_keyboard()
+    }
+
+    pub(crate) fn handle_shortcut_guide_event(
+        &mut self,
+        event: &crate::tui::TuiEvent,
+        guide_owns_input: bool,
+    ) -> bool {
+        self.bottom_pane
+            .handle_shortcut_guide_event(event, guide_owns_input)
     }
 
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {

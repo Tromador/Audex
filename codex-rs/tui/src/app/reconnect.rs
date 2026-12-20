@@ -21,6 +21,7 @@ pub(super) struct ReconnectState {
         (crate::backend_id::BackendId, ThreadId),
         Box<codex_app_server_protocol::ErrorNotification>,
     >,
+    pub(super) interrupted_daybreak_switch: Option<(crate::backend_id::ThreadKey, String)>,
     pub(super) offline: bool,
     pub(super) failed: bool,
     pub(super) presentation: ReconnectPresentation,
@@ -46,6 +47,7 @@ pub(super) async fn reconnect(
     local_settings: crate::local_settings::LocalSettings,
     statusline_enabled_at_startup: bool,
     thread_id: Option<ThreadId>,
+    interrupted_daybreak_switch: Option<(crate::backend_id::ThreadKey, String)>,
     remote_cwd: Option<PathBuf>,
     task_tools: ThreadToolTransport,
     presentation: ReconnectPresentation,
@@ -97,7 +99,22 @@ pub(super) async fn reconnect(
                     )
                     .await
                 {
-                    Ok(thread) => (Some(thread), None),
+                    Ok(mut thread) => {
+                        // A lost model-update reply may still mean success. Only undo the
+                        // opt-in if the resumed thread is still on the original model.
+                        if let Some((key, original_model)) = &interrupted_daybreak_switch
+                            && *key == backend_id.thread(thread_id)
+                            && thread.session.model == *original_model
+                            && thread.session.daybreak_enabled
+                        {
+                            stage = "restoring Daybreak settings";
+                            session
+                                .thread_metadata_update_daybreak(thread_id, /*enabled*/ false)
+                                .await?;
+                            thread.session.daybreak_enabled = false;
+                        }
+                        (Some(thread), None)
+                    }
                     Err(error)
                         if matches!(
                             error.downcast_ref::<TypedRequestError>(),
@@ -182,6 +199,7 @@ impl App {
             self.local_settings.clone(),
             self.chat_widget.statusline_feature_enabled,
             self.reconnect_thread_id(),
+            self.reconnect.interrupted_daybreak_switch.clone(),
             session.remote_cwd_override().map(Path::to_path_buf),
             session.thread_tool_transport(),
             self.reconnect.presentation,
@@ -396,7 +414,6 @@ impl App {
                 .overview
                 .last_messages
                 .retain(|id, _| other_backend(id));
-            self.agents_overview.pending_pin_change = None;
             self.agents_overview.pending_usage = None;
             self.agents_overview.usage_disabled = false;
             self.statusline_picker = None;
@@ -453,8 +470,7 @@ impl App {
         app_server: &AppServerSession,
         search_dir: PathBuf,
     ) {
-        self.chat_widget.pending_cloud_skills_refresh = None;
-        self.chat_widget.set_cloud_account_skills(Vec::new());
+        self.bind_cloud_account_skills(app_server.backend_id());
         self.chat_widget.snapshot_local_images = self.app_server_target.uses_remote_workspace();
         self.chat_widget.thread_params_mode = app_server.thread_params_mode();
         self.chat_widget.app_server_path_convention = app_server.path_convention();
@@ -570,6 +586,7 @@ impl App {
         self.retain_unconfirmed_dot_sends();
         self.backtrack.revert_queued = false;
         for (parent, pane) in &mut self.threads.sidebars {
+            pane.desktop_click = None;
             pane.focus_document_request = None;
             pane.agents.pending_link = None;
             if let Some(tab) = pane.diff_tab() {
@@ -644,6 +661,13 @@ impl App {
             self.cancel_agents_overview_refresh(owner);
         }
         let reconnecting = app_server.backend_id();
+        // The old connection owned these subscriptions. Finish local cleanup without
+        // unsubscribing any thread that was just resumed on the new connection.
+        for (key, release) in &mut self.threads.overview.pending_blank_releases {
+            if key.backend_id == reconnecting {
+                *release = agents_overview::BlankRelease::Released;
+            }
+        }
         self.threads.forget_parked_stores(reconnecting);
         // The displayed task was resumed above. Keep offscreen selections pending until those
         // tasks can be resumed from the server too; their old confirmations cannot arrive.
@@ -888,6 +912,7 @@ impl App {
         if let ThreadToolTransport::Mcp(server) = app_server.thread_tool_transport() {
             server.reconnect(app_server.request_handle(), sender);
         }
+        self.reconnect.interrupted_daybreak_switch = None;
         self.reconnect.offline = false;
         if self.chat_widget.refresh_config_panel(/*notice*/ None) {
             self.app_event_tx

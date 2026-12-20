@@ -36,7 +36,7 @@ impl SessionTask for ExternalConversationTask {
     }
 
     async fn run(
-        self: Arc<Self>,
+        self,
         session: Arc<Session>,
         ctx: Arc<TurnContext>,
         input: Vec<TurnInput>,
@@ -48,11 +48,10 @@ impl SessionTask for ExternalConversationTask {
             .expect("external execution")
             .take()
             .ok_or_else(|| CodexErr::Fatal("External conversation was already started".into()))?;
-        session.emit_turn_started(&ctx, self.kind()).await;
         // Record only the admitted operator input, without executing prompt hooks.
         let mut input_error = None;
         for item in input {
-            if let Err(error) = crate::hook_runtime::record_pending_input(
+            if let Err(error) = crate::session::turn_recording::record_pending_input(
                 &session,
                 &ctx,
                 ctx.model_info(),
@@ -114,6 +113,7 @@ impl SessionTask for ExternalConversationTask {
             )
             .await;
         let item = TurnItem::AgentMessage(AgentMessageItem {
+            file_environment: None,
             id: uuid::Uuid::new_v4().to_string(),
             content: vec![AgentMessageContent::Text { text }],
             phase: Some(MessagePhase::FinalAnswer),

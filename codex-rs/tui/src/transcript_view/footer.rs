@@ -1,5 +1,5 @@
 //! Project transcript interactions and page-loading feedback into the existing footer.
-//! Loading never inserts transcript rows; the owner schedules motion only while a page is pending.
+//! The footer yields loading feedback to the temporary row at the top of the viewport.
 //! Surface owners supply the latest shortcut because legacy pagers reserve Escape for editing.
 //! Known navigation labels style keys separately from prose; transcript and query text stay untouched.
 
@@ -61,12 +61,30 @@ impl TranscriptView {
                 is_interactive: true,
             });
         }
-        if let Some(footer) = self.dot_footer(width) {
+        if !self.select_mode.is_some_and(|mode| mode.yank.is_some())
+            && let Some(footer) = self.dot_footer(width)
+        {
             return Some(footer);
         }
 
-        if self.select_mode.is_some() {
-            let hints = if let Some(hints) = self.block_mark_hints() {
+        if let Some(mode) = self.select_mode {
+            let hints = if self.is_yanking_history() {
+                [
+                    "Loading older lines to copy · esc cancel",
+                    "Loading… · esc cancel",
+                    "esc cancel",
+                    "esc",
+                ]
+                .map(str::to_owned)
+            } else if mode.yank == Some(super::select_mode::PendingYank::Motion) {
+                [
+                    "y copy line · h/l/w/b/e/0/$ copy text · j/k/g/G copy lines · esc cancel",
+                    "y copy line · w/b/e/0/$ copy text · j/k copy lines · esc cancel",
+                    "y copy line · esc cancel",
+                    "esc cancel",
+                ]
+                .map(str::to_owned)
+            } else if let Some(hints) = self.block_mark_hints() {
                 hints
             } else if let Some(mark) = self.table_mark() {
                 let (full, short, minimal) =
@@ -114,23 +132,31 @@ impl TranscriptView {
                 ]
             } else if has_selected_text {
                 let copy = crate::key_hint::ctrl(KeyCode::Char('c')).display_label();
+                let lines = if self.can_yank_lines() {
+                    " · Y copy lines"
+                } else {
+                    ""
+                };
                 [
                     format!(
-                        "arrows/hjkl/w/b/e/shift+arrows move · home/end/0/$/g/G/⌃home/⌃end ends · pgup/pgdn/⌃b/⌃f/⌃u/⌃d page · v/space/V mark · o swap · / find · y/{copy} copy · enter copy & latest · esc clear · q close"
+                        "arrows/hjkl/w/b/e/shift+arrows move · home/end/0/$/g/G/⌃home/⌃end ends · pgup/pgdn/⌃b/⌃f/⌃u/⌃d page · v/space/V mark · o swap · / find · y/{copy} copy{lines} · enter copy & latest · esc clear · q close"
                     ),
                     format!(
-                        "arrows/hjkl move · o swap · y/{copy} copy · enter copy & latest · esc clear · q close"
+                        "arrows/hjkl move · o swap · y/{copy} copy{lines} · enter copy & latest · esc clear · q close"
                     ),
-                    format!("y/{copy} copy · enter copy & latest · esc clear · q close"),
-                    "enter copy · q close".to_owned(),
+                    format!("y/{copy} copy{lines} · enter copy & latest · esc clear"),
+                    format!("y copy{lines} · q close"),
                 ]
             } else {
+                let line = if self.can_yank_lines() { "Y/yy" } else { "yy" };
                 [
-                    "arrows/hjkl/w/b/e move · home/end/0/$/g/G/⌃home/⌃end ends · pgup/pgdn/⌃b/⌃f/⌃u/⌃d page · v/space/V/shift+arrows mark · / find · n/N next · enter/q/esc close"
-                        .to_owned(),
-                    "arrows/hjkl/w/b/e move · 0/$/g/G ends · v/space/V mark · / find · enter/q/esc close"
-                        .to_owned(),
-                    "arrows/hjkl move · v/space/V mark · / find · enter/q/esc close".to_owned(),
+                    format!(
+                        "arrows/hjkl/w/b/e move · home/end/0/$/g/G/⌃home/⌃end ends · pgup/pgdn/⌃b/⌃f/⌃u/⌃d page · v/space/V/shift+arrows mark · {line} copy line · / find · n/N next · enter/q/esc close"
+                    ),
+                    format!(
+                        "arrows/hjkl/w/b/e move · 0/$/g/G ends · v/space/V mark · {line} copy line · / find · enter/q/esc close"
+                    ),
+                    format!("arrows/hjkl move · v/V mark · {line} copy line · / find · q close"),
                     "v mark · enter/q close".to_owned(),
                 ]
             };
@@ -144,7 +170,7 @@ impl TranscriptView {
                 is_interactive: true,
             });
         }
-        let pending = self.is_loading_history() || self.history == TranscriptHistoryState::Failed;
+        let pending = self.loading_in_footer() || self.history == TranscriptHistoryState::Failed;
         if has_selected_text {
             return Some(TranscriptFooter {
                 text: if self.tail_visible && !pending {
@@ -192,7 +218,7 @@ impl TranscriptView {
             // Loading must not resize the composer or move its caret. Shorten secondary text
             // before clipping either shortcut; failed loads prioritize their retry action.
             if status.width() > usize::from(width) {
-                status = if self.is_loading_history() {
+                status = if self.loading_in_footer() {
                     let loading = if navigation.is_empty() {
                         if "↑ Loading…".width() <= usize::from(width) {
                             "Loading…"
@@ -248,9 +274,9 @@ impl TranscriptView {
         navigation: &str,
         motion: MotionMode,
     ) -> Line<'static> {
-        if self.is_loading_history() {
+        if self.loading_in_footer() {
             let mut spans = vec!["↑ ".fg(accent_color())];
-            spans.extend(shimmer_text("Loading earlier messages…", motion));
+            spans.extend(shimmer_text(history_scroll::LOADING_MESSAGE, motion));
             if self.unseen_activity {
                 spans.push(" · New activity".dim());
             }
@@ -294,6 +320,12 @@ impl TranscriptView {
         Line::from(spans)
     }
 
+    pub(crate) fn loading_in_footer(&self) -> bool {
+        self.is_loading_history()
+            && self.loading_area.is_empty()
+            && (!self.waiting_for_older_page() || self.area.height <= 1)
+    }
+
     pub(crate) fn is_loading_history(&self) -> bool {
         matches!(
             self.history,
@@ -331,6 +363,9 @@ pub(super) fn navigation_line(navigation: &str) -> Line<'static> {
         let action = [
             " copy & follow",
             " copy & latest",
+            " copy line",
+            " copy lines",
+            " copy text",
             " open link",
             " clear selection",
             " copy+↓",

@@ -7,6 +7,7 @@ use crate::protocol::v2::CommandExecutionSource;
 use crate::protocol::v2::CommandExecutionStatus;
 use crate::protocol::v2::FileChangePatchUpdatedNotification;
 use crate::protocol::v2::FileUpdateChange;
+use crate::protocol::v2::FunctionCallOutputKind;
 use crate::protocol::v2::ItemCompletedNotification;
 use crate::protocol::v2::PatchApplyStatus;
 use crate::protocol::v2::PatchChangeKind;
@@ -17,6 +18,8 @@ use crate::protocol::v2::ReasoningTextDeltaNotification;
 use crate::protocol::v2::TurnCompletedNotification;
 use crate::protocol::v2::TurnStartedNotification;
 use crate::protocol::v2::TurnStatus;
+use codex_protocol::models::FunctionCallOutputBody;
+use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_utils_path_uri::LegacyAppPathString;
 use pretty_assertions::assert_eq;
 
@@ -170,6 +173,60 @@ fn replay_only_includes_the_current_turn() {
     assert_eq!(state.in_progress_items(), [current]);
 }
 
+#[test]
+fn live_summary_keeps_an_opening_delivery_across_a_steer() {
+    let mut state = started_state();
+    let delivery = completed(ThreadItemPayload::FunctionCallOutput {
+        id: "prompt".into(),
+        name: "assign".into(),
+        namespace: None,
+        kind: Some(FunctionCallOutputKind::Delegation),
+        is_steer: false,
+        output: FunctionCallOutputBody::Text("Check the build.".into()),
+    });
+    for item in [
+        completed(ThreadItemPayload::ContextCompaction {
+            id: "compact".into(),
+        }),
+        delivery.clone(),
+        completed(ThreadItemPayload::UserMessage {
+            id: "steer".into(),
+            client_id: None,
+            content: Vec::new(),
+        }),
+    ] {
+        state.observe(&ServerNotification::ItemCompleted(item));
+    }
+    let summary = state.current_turn_snapshot(TurnItemsView::Summary).unwrap();
+    assert_eq!(summary.items, [delivery.item]);
+}
+
+#[test]
+fn summary_requires_a_nonblank_string_for_marked_prompts() {
+    let content =
+        FunctionCallOutputBody::ContentItems(vec![FunctionCallOutputContentItem::InputText {
+            text: "Check the build.".into(),
+        }]);
+    for (output, visible) in [
+        (
+            FunctionCallOutputBody::Text("Check the build.".into()),
+            true,
+        ),
+        (FunctionCallOutputBody::Text("  ".into()), false),
+        (content, false),
+    ] {
+        let item = ThreadItemPayload::FunctionCallOutput {
+            id: "output".into(),
+            name: "assign".into(),
+            namespace: None,
+            kind: Some(FunctionCallOutputKind::Delegation),
+            is_steer: false,
+            output,
+        };
+        assert_eq!(TurnItemsView::is_delivered_prompt(&item), visible);
+    }
+}
+
 /// Live summaries keep the first user message and latest answer only while the turn is open.
 #[test]
 fn live_snapshot_selects_items_and_clears_on_completion() {
@@ -281,8 +338,12 @@ fn snapshots_include_plan_reasoning_and_file_change_updates() {
         },
     ));
     let changes = vec![FileUpdateChange {
+        path_uri: None,
         path: "src/main.rs".to_string(),
-        kind: PatchChangeKind::Update { move_path: None },
+        kind: PatchChangeKind::Update {
+            move_path: None,
+            move_path_uri: None,
+        },
         diff: "+updated".to_string(),
     }];
     state.observe(&ServerNotification::FileChangePatchUpdated(
@@ -415,12 +476,14 @@ fn agent_message(id: &str, text: &str) -> ThreadItemPayload {
         memory_citation: None,
         delivery: None,
         questions: None,
+        file_environment: None,
     }
 }
 
 fn command(id: &str) -> ThreadItemPayload {
     ThreadItemPayload::CommandExecution {
         sandbox_type: None,
+        executor_environment_id: None,
         model_context: None,
         id: id.to_string(),
         plugin_id: None,

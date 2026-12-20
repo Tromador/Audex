@@ -52,9 +52,9 @@ pub(crate) fn normalize_working_snapshot(text: String) -> String {
     let text = normalize_snapshot_paths(text)
         .replace("◦ Working", "• Working")
         .replace("◦ Wor…", "• Wor…");
-    regex_lite::Regex::new(r"• Working \(\d+s")
+    regex_lite::Regex::new(r"Working \((?:\d+h )?(?:\d+m )?\d+s")
         .expect("valid working timer pattern")
-        .replace_all(&text, "• Working (0s")
+        .replace_all(&text, "Working (0s")
         .into_owned()
 }
 
@@ -650,6 +650,27 @@ pub(super) fn handle_model_verification(
     );
 }
 
+pub(super) fn start_agent_message(chat: &mut ChatWidget, text: &str, phase: Option<MessagePhase>) {
+    chat.handle_server_notification(
+        ServerNotification::ItemStarted(ItemStartedNotification::new(
+            thread_id(chat),
+            "turn-1".into(),
+            AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
+                moderation: None,
+                id: "msg-1".into(),
+                text: text.into(),
+                phase,
+                memory_citation: None,
+                delivery: None,
+                questions: None,
+            },
+            /*started_at_ms*/ 0,
+        )),
+        /*replay_kind*/ None,
+    );
+}
+
 pub(crate) fn handle_agent_message_delta(chat: &mut ChatWidget, delta: impl Into<String>) {
     chat.handle_server_notification(
         ServerNotification::AgentMessageDelta(
@@ -794,27 +815,6 @@ pub(super) fn handle_apply_patch_approval_request(
     chat.on_apply_patch_approval_request(id.into(), event);
 }
 
-fn file_update_changes_from_tui(changes: HashMap<PathBuf, FileChange>) -> Vec<FileUpdateChange> {
-    changes
-        .into_iter()
-        .map(|(path, change)| {
-            let (kind, diff) = match change {
-                FileChange::Add { content } => (PatchChangeKind::Add, content),
-                FileChange::Delete { content } => (PatchChangeKind::Delete, content),
-                FileChange::Update {
-                    unified_diff,
-                    move_path,
-                } => (PatchChangeKind::Update { move_path }, unified_diff),
-            };
-            FileUpdateChange {
-                path: path.display().to_string(),
-                kind,
-                diff,
-            }
-        })
-        .collect()
-}
-
 pub(super) fn handle_patch_apply_begin(
     chat: &mut ChatWidget,
     call_id: impl Into<String>,
@@ -827,7 +827,9 @@ pub(super) fn handle_patch_apply_begin(
             turn_id.into(),
             AppServerThreadItemPayload::FileChange {
                 id: call_id.into(),
-                changes: file_update_changes_from_tui(changes),
+                changes: codex_app_server_protocol::convert_patch_changes(
+                    &changes, /*environment_cwd*/ None,
+                ),
                 status: AppServerPatchApplyStatus::InProgress,
             },
             /*started_at_ms*/ 0,
@@ -849,7 +851,9 @@ pub(super) fn handle_patch_apply_end(
             turn_id.into(),
             AppServerThreadItemPayload::FileChange {
                 id: call_id.into(),
-                changes: file_update_changes_from_tui(changes),
+                changes: codex_app_server_protocol::convert_patch_changes(
+                    &changes, /*environment_cwd*/ None,
+                ),
                 status,
             },
             /*started_at_ms*/ None,
@@ -869,6 +873,7 @@ pub(super) fn handle_view_image_tool_call(
             thread_id(chat),
             "turn-1".to_string(),
             AppServerThreadItemPayload::ImageView {
+                path_uri: None,
                 id: call_id.into(),
                 path: path.into(),
             },
@@ -895,11 +900,13 @@ pub(super) fn handle_image_generation_end(
                 status: status.into(),
                 revised_prompt,
                 image: GeneratedImageRef::Inline {
-                    result: String::new(),
+                    result: Arc::default(),
                 },
                 transparent_background: None,
                 failure: None,
-                saved_path,
+                saved_path: saved_path.map(Into::into),
+                saved_path_display: None,
+                saved_path_uri: None,
                 input_images: Vec::new(),
                 imagegen_request_id: None,
                 generation_id: None,
@@ -954,6 +961,7 @@ pub(super) fn replay_agent_message(
 ) {
     chat.replay_thread_item(
         AppServerThreadItemPayload::AgentMessage {
+            file_environment: None,
             moderation: None,
             id: item_id.to_string(),
             text: text.into(),
@@ -1017,6 +1025,7 @@ pub(super) fn begin_exec_with_source(
     let item = AppServerThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: call_id.to_string(),
         command: codex_shell_command::parse_command::shlex_join(&command),
         cwd: chat.config.cwd.clone().into(),
@@ -1044,6 +1053,7 @@ pub(crate) fn begin_unified_exec_startup(
     let item = AppServerThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: call_id.to_string(),
         command: codex_shell_command::parse_command::shlex_join(&command),
         cwd: chat.config.cwd.clone().into(),
@@ -1111,6 +1121,7 @@ pub(crate) fn complete_assistant_message(
             chat.thread_id.map(|id| id.to_string()).unwrap_or_default(),
             "turn-1".to_string(),
             AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: item_id.to_string(),
                 text: text.to_string(),
@@ -1131,6 +1142,7 @@ pub(super) fn pending_steer(text: &str) -> PendingSteer {
         client_id: "test-submission".to_string(),
         admitted_turn_id: None,
         retry_on_interrupt: false,
+        needs_confirmation: false,
         optimistically_rendered: false,
         user_message: UserMessage::from(text),
         history_record: UserMessageHistoryRecord::UserMessageText,
@@ -1287,6 +1299,7 @@ pub(super) fn end_exec(
         AppServerThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id,
             command,
             cwd,

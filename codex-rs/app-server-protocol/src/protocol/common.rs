@@ -1613,6 +1613,12 @@ client_request_definitions! {
         response: v2::GetWorkspaceMessagesResponse,
     },
 
+    DismissOrganizationMessage => "account/organizationMessages/dismiss" {
+        params: v2::DismissOrganizationMessageParams,
+        serialization: global("organization-messages"),
+        response: v2::DismissOrganizationMessageResponse,
+    },
+
     SendAddCreditsNudgeEmail => "account/sendAddCreditsNudgeEmail" {
         params: v2::SendAddCreditsNudgeEmailParams,
         serialization: global("account-auth"),
@@ -1621,6 +1627,7 @@ client_request_definitions! {
 
     FeedbackUpload => "feedback/upload" {
         params: v2::FeedbackUploadParams,
+        inspect_params: true,
         serialization: None,
         response: v2::FeedbackUploadResponse,
     },
@@ -2777,6 +2784,7 @@ mod tests {
             request_id: request_id(),
             params: v2::ConfigReadParams {
                 include_layers: false,
+                exclude_origins: None,
                 cwd: None,
             },
         };
@@ -3479,6 +3487,7 @@ mod tests {
         let response = ClientResponse::ThreadStart {
             request_id: RequestId::Integer(7),
             response: v2::ThreadStartResponse {
+                isolated_dynamic_tools: false,
                 disabled_plugin_ids: Vec::new(),
                 thread: v2::Thread {
                     originator: None,
@@ -4197,10 +4206,20 @@ mod tests {
                 "params": {
                     "cursor": null,
                     "limit": null,
-                    "threadId": null
+                    "threadId": null,
+                    "names": null,
+                    "compact": null
                 }
             }),
             serde_json::to_value(&request)?,
+        );
+        assert_eq!(
+            serde_json::from_value::<ClientRequest>(json!({
+                "method": "experimentalFeature/list",
+                "id": 8,
+                "params": {"compact": null}
+            }))?,
+            request
         );
         Ok(())
     }
@@ -4213,6 +4232,8 @@ mod tests {
                 cursor: Some("3".to_string()),
                 limit: Some(2),
                 thread_id: Some("00000000-0000-4000-8000-000000000001".to_string()),
+                names: None,
+                compact: None,
             },
         };
         assert_eq!(
@@ -4222,7 +4243,9 @@ mod tests {
                 "params": {
                     "cursor": "3",
                     "limit": 2,
-                    "threadId": "00000000-0000-4000-8000-000000000001"
+                    "threadId": "00000000-0000-4000-8000-000000000001",
+                    "names": null,
+                    "compact": null
                 }
             }),
             serde_json::to_value(&request)?,

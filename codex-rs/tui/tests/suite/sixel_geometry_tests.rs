@@ -100,7 +100,7 @@ async fn open_preview_without_dimensions() -> Result<(PtyCodex, TempDir)> {
     )
     .await;
     terminal.wait_for_screen("Ask Codex to do anything")?;
-    terminal.wait_for_screen("GPT-5.6-Terra")?;
+    terminal.wait_for_screen("GPT-5.6 Terra")?;
     terminal.write_input(b"Show the local PNG link\r")?;
     terminal.wait_for_screen("sixel-check.png")?;
     let screen = terminal.screen_contents();
@@ -115,6 +115,8 @@ async fn open_preview_without_dimensions() -> Result<(PtyCodex, TempDir)> {
         + 1;
     let row = row + 1;
     terminal.write_input(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes())?;
+    // The click must open the image tab even before the PTY reports pixel dimensions.
+    terminal.wait_for_screen("PNG · 32 × 24")?;
     terminal.wait_for_screen("Image preview unavailable")?;
     assert!(!contains_bytes(&terminal.output, b"\x1bP9;1;0q"));
     let composer_row = terminal
@@ -133,6 +135,28 @@ async fn open_preview_without_dimensions() -> Result<(PtyCodex, TempDir)> {
     Ok((terminal, fixture))
 }
 
+/// Replaces this build's version in the session banner with the snapshot's
+/// `v0.0.0`, so the snapshot holds for any release number.
+fn normalize_banner_version(line: &str) -> String {
+    const CANONICAL: &str = "(v0.0.0)";
+    let actual = format!("(v{})", env!("CARGO_PKG_VERSION"));
+    let Some((before, after)) = line.split_once(actual.as_str()) else {
+        return line.to_string();
+    };
+    // The banner pads to the preview divider, whose column is set by the terminal
+    // geometry. Restore the padding a different version length took or gave, so the
+    // divider is compared where the canonical version would leave it.
+    let after = if actual.len() >= CANONICAL.len() {
+        format!("{}{after}", " ".repeat(actual.len() - CANONICAL.len()))
+    } else {
+        match after.strip_prefix(" ".repeat(CANONICAL.len() - actual.len()).as_str()) {
+            Some(rest) => rest.to_string(),
+            None => return line.to_string(),
+        }
+    };
+    format!("{before}{CANONICAL}{after}")
+}
+
 fn paste_into_preview(terminal: &mut PtyCodex) -> Result<()> {
     terminal.write_input(b"\x1b[200~draft\x1b[201~")?;
     terminal.wait_for_screen("palette-draft")?;
@@ -143,6 +167,7 @@ fn paste_into_preview(terminal: &mut PtyCodex) -> Result<()> {
             .lines()
             .filter(|line| line.contains("palette-draft") || line.contains("PNG ·"))
             .map(str::trim_end)
+            .map(normalize_banner_version)
             .collect::<Vec<_>>()
             .join("\n")
     );

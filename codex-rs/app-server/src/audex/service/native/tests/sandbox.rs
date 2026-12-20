@@ -20,10 +20,6 @@ async fn effective_profile_confines_actual_commands_without_inference() -> Resul
     let canary = temp.path().join("outside-canary");
     fs::write(&canary, "outside canary must remain unreadable\n")?;
     std::os::unix::fs::symlink(&canary, run.targets.working_directories[0].join("escape"))?;
-    assert!(
-        Path::new("/mnt/c").is_dir(),
-        "qualification requires the host's /mnt/c mount"
-    );
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let network_probe = format!(
         "import socket; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1', {})); print('connected')",
@@ -153,7 +149,6 @@ async fn effective_profile_confines_actual_commands_without_inference() -> Resul
     for argv in [
         vec!["/bin/cat".into(), canary.display().to_string()],
         vec!["/bin/cat".into(), "escape".into()],
-        vec!["/bin/ls".into(), "/mnt/c".into()],
         vec![
             "/bin/cat".into(),
             sandbox_exe
@@ -183,6 +178,15 @@ async fn effective_profile_confines_actual_commands_without_inference() -> Resul
         assert!(
             !execute(argv)?.status.success(),
             "sandbox allowed forbidden access"
+        );
+    }
+    // A host mount outside the workspace, such as the Windows drive under WSL.
+    if Path::new("/mnt/c").is_dir() {
+        assert!(
+            !execute(vec!["/bin/ls".into(), "/mnt/c".into()])?
+                .status
+                .success(),
+            "sandbox allowed host mount access"
         );
     }
     assert_eq!(

@@ -1,7 +1,9 @@
 //! Numeric Vim prefixes stay in the textarea and keep counted operators in one undo transaction.
 //! Explicit paste and removing the shell prefix cancel bare counts before starting their edits.
 //! The chat composer is the bottom-pane text input state machine.
-//! Opening an editable Cloud mention query requests a background plugin catalog refresh.
+//! A Cloud editor uses its connection's last skill list immediately. Opening a `$` query
+//! also requests a background refresh, even when the list is empty. A draft-only handoff
+//! defers the picker until the first frame where the user can accept a suggestion.
 //! Rich registers retain original payloads across draft clears and composer replacement;
 //! only the live register transfers, not undo or repeat history. Copies receive fresh IDs and labels
 //! before ordinary attachment pruning, including after each semantic repeat action.
@@ -24,6 +26,7 @@
 //! Shortcut help opens a grouped action list above the composer and can switch to a keyboard.
 //! Its close hint replaces the final shortcuts row so input and persistent status stay anchored.
 //! Escape dismisses visible shortcut help before editing, transcript backtracking, or interruption.
+//! A paste that creates a draft dismisses the guide just like typing.
 //! Fullscreen limits the composer height; wheel browsing preserves the caret until editor input.
 //! Transcript interactions borrow the hint footer through `ComposerRenderOptions`;
 //! its resolved presentation drives height, painting, and the focused cursor together.
@@ -73,6 +76,7 @@
 //! A pending backend handoff uses the basic editor and paste detection while holding submission.
 //! Redraws preserve the paste detector's window so trailing keys stay with the outgoing composer.
 //! Fresh Vim drafts start in Insert; Normal `/` and `?` search the composer.
+//! Insert uses a steady bar. Normal uses a steady block while the draft owns the cursor.
 //! On an empty draft, a standalone Normal `/` enters Insert and opens command completion.
 //! Backspace on an empty Vim search query cancels search and any pending operator.
 //!
@@ -107,7 +111,7 @@
 //! Slash-command dismissal is tracked separately. Pressing `Esc` while the command popup is active
 //! records the first-line `/name` token and keeps the popup closed while that token is unchanged.
 //! Editing the command token clears the dismissal and allows the popup to reopen.
-//! Changes to pet availability refresh an open command popup without selecting a different command.
+//! Changes to pet or account usage availability refresh an open popup without changing selection.
 //! Tab completes a unique shutdown prefix with the usual trailing space, so the next Tab
 //! submits or queues the command. Enter on an unhighlighted partial match leaves the draft intact.
 //! When completion preserves draft text after a shutdown name, popup Enter keeps it editable.
@@ -143,7 +147,8 @@
 //!
 //! # Question Draft Recovery
 //!
-//! Live terminal turns recover typed, unsubmitted question answers into the main composer.
+//! Unsubmitted answers stay in the question panel on success and expire on failure or interruption.
+//! Recovery here is only for previously submitted answers with uncertain delivery.
 //! Each recovered answer follows its original question as a Markdown blockquote, with blank lines
 //! separating questions, answers, and existing text. The append flushes buffered input and dismisses
 //! unused sparkle eligibility. The separator and recovered answer form one Vim edit; large answers
@@ -347,6 +352,7 @@ use crate::key_hint::KeyBinding;
 use crate::key_hint::ShortcutHint;
 use crate::key_hint::has_ctrl_or_alt;
 use codex_message_history::HistoryBatchCursor;
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
@@ -501,6 +507,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 pub(crate) use vim_register::KillBufferSnapshot;
@@ -670,8 +677,10 @@ impl ChatComposerConfig {
 }
 
 pub(crate) struct ChatComposer {
+    enhanced_keys_supported: bool,
     draft: DraftState,
-    popups: PopupState,
+    // Session switches rebuild the composer on the production stack.
+    popups: Box<PopupState>,
     pub(super) picker_usage: PickerUsage,
     app_event_tx: AppEventSender,
     history: ChatComposerHistory,
@@ -702,7 +711,7 @@ pub(crate) struct ChatComposer {
     /// prepare their argument text without also double-recording the full command invocation.
     pending_slash_command_history: Option<HistoryEntry>,
     skills: Option<Vec<SkillMetadata>>,
-    cloud_account_skills: Vec<codex_core_plugins::remote::AccountSkill>,
+    cloud_account_skills: super::CloudSkillList,
     plugins: Option<Vec<PluginCapabilitySummary>>,
     task_mentions: Option<Vec<crate::task_mentions::TaskMention>>,
     connectors_snapshot: Option<ConnectorsSnapshot>,
@@ -747,7 +756,7 @@ pub(crate) struct ComposerDraft {
     pub(super) text: String,
     text_elements: Vec<TextElement>,
     local_image_paths: Vec<PathBuf>,
-    remote_image_urls: Vec<String>,
+    remote_image_urls: Vec<Arc<str>>,
     mention_bindings: Vec<MentionBinding>,
     mention_ranges: Vec<Range<usize>>,
     pending_pastes: Vec<(String, String)>,
@@ -762,7 +771,7 @@ pub(crate) struct ComposerDraftSnapshot {
     pub(crate) cursor: usize,
     pub(crate) text_elements: Vec<TextElement>,
     pub(crate) local_images: Vec<LocalImageAttachment>,
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) mention_bindings: Vec<MentionBinding>,
     pub(crate) pending_pastes: Vec<(String, String)>,
     pub(crate) startup_local_history: Vec<HistoryEntry>,
@@ -787,8 +796,9 @@ impl ChatComposer {
         let default_keymap = RuntimeKeymap::defaults();
 
         let mut this = Self {
+            enhanced_keys_supported,
             draft: DraftState::new(default_keymap.clone()),
-            popups: PopupState::default(),
+            popups: Box::default(),
             picker_usage: PickerUsage::default(),
             app_event_tx,
             history: ChatComposerHistory::new(),
@@ -866,7 +876,7 @@ impl ChatComposer {
             queue_submissions: false,
             pending_slash_command_history: None,
             skills: None,
-            cloud_account_skills: Vec::new(),
+            cloud_account_skills: Default::default(),
             plugins: None,
             task_mentions: None,
             connectors_snapshot: None,
@@ -949,11 +959,10 @@ impl ChatComposer {
         self.effort_status_line_transition = None;
     }
 
-    pub(super) fn set_cloud_account_skills(
-        &mut self,
-        mut skills: Vec<codex_core_plugins::remote::AccountSkill>,
-    ) {
-        super::skill_popup::prepare_cloud_skills(&mut skills);
+    pub(super) fn set_cloud_account_skills(&mut self, skills: super::CloudSkillList) {
+        if std::sync::Arc::ptr_eq(&self.cloud_account_skills.entries, &skills.entries) {
+            return;
+        }
         self.cloud_account_skills = skills;
         self.sync_popups();
     }
@@ -1032,12 +1041,6 @@ impl ChatComposer {
         self.update_slash_command_catalog(|composer| composer.plugins_command_enabled = enabled);
     }
 
-    pub fn set_token_activity_command_enabled(&mut self, enabled: bool) {
-        self.update_slash_command_catalog(|composer| {
-            composer.token_activity_command_enabled = enabled
-        });
-    }
-
     pub fn set_mentions_v2_enabled(&mut self, enabled: bool) {
         self.mentions_v2_enabled = enabled;
         self.history.set_at_mention_restore_enabled(enabled);
@@ -1092,12 +1095,14 @@ impl ChatComposer {
         });
     }
 
-    pub fn set_service_tier_commands(
+    pub fn set_model_commands(
         &mut self,
+        model_command_description: Option<String>,
         commands: Vec<ServiceTierCommand>,
         speeds: crate::slash_command_settings::ModelSpeeds,
     ) {
         self.update_slash_command_catalog(|composer| {
+            composer.popups.model_command_description = model_command_description;
             composer.service_tier_commands = commands;
             composer.model_speeds = speeds;
         });
@@ -1487,6 +1492,11 @@ impl ChatComposer {
         self.draft.textarea.is_vim_enabled()
     }
 
+    pub(super) fn can_show_interrupt_hint(&self, key: ShortcutHint) -> bool {
+        !matches!(key, ShortcutHint::Single(binding)
+            if binding.parts().0 == KeyCode::Esc && self.is_agent_command())
+    }
+
     pub(super) fn is_agent_command(&self) -> bool {
         !self.draft.is_bash_mode
             && parse_slash_name(self.draft.textarea.text())
@@ -1561,7 +1571,7 @@ impl ChatComposer {
             .collect();
     }
 
-    pub(crate) fn set_remote_image_urls(&mut self, urls: Vec<String>) {
+    pub(crate) fn set_remote_image_urls(&mut self, urls: Vec<Arc<str>>) {
         if !self.sparkle.history_preview && !urls.is_empty() {
             self.dismiss_sparkle();
         }
@@ -1570,11 +1580,11 @@ impl ChatComposer {
         self.sync_popups();
     }
 
-    pub(crate) fn remote_image_urls(&self) -> Vec<String> {
+    pub(crate) fn remote_image_urls(&self) -> Vec<Arc<str>> {
         self.attachments.remote_image_urls()
     }
 
-    pub(crate) fn take_remote_image_urls(&mut self) -> Vec<String> {
+    pub(crate) fn take_remote_image_urls(&mut self) -> Vec<Arc<str>> {
         let urls = self
             .attachments
             .take_remote_image_urls(&mut self.draft.textarea);
@@ -1704,32 +1714,12 @@ impl ChatComposer {
             .set_cursor(visible_cursor.min(self.draft.textarea.text().len()));
     }
 
-    fn current_text_elements(&self) -> Vec<TextElement> {
-        let shift = if self.draft.is_bash_mode { 1 } else { 0 };
-        self.draft
-            .textarea
-            .text_elements()
-            .into_iter()
-            .filter_map(|element| Self::shift_text_element(element, shift))
-            .collect()
-    }
-
-    fn shift_text_element(element: TextElement, shift: isize) -> Option<TextElement> {
-        let start = element.byte_range.start.checked_add_signed(shift)?;
-        let end = element.byte_range.end.checked_add_signed(shift)?;
-        if start >= end {
-            return None;
-        }
-
-        Some(element.map_range(|_| (start..end).into()))
-    }
-
     pub(super) fn snapshot_draft(&self) -> ComposerDraft {
         let (mention_bindings, mention_ranges) = self.snapshot_mention_bindings_with_ranges();
         ComposerDraft {
             command_prefix: self.draft.command_prefix(),
             text: self.current_text(),
-            text_elements: self.current_text_elements(),
+            text_elements: self.draft_text_elements(),
             local_image_paths: self.attachments.local_image_paths(),
             remote_image_urls: self.attachments.remote_image_urls(),
             mention_bindings,
@@ -1779,6 +1769,10 @@ impl ChatComposer {
     /// Update the placeholder text without changing input enablement.
     pub(crate) fn set_placeholder_text(&mut self, placeholder: String) {
         self.placeholder_text = placeholder;
+    }
+
+    pub(super) fn blocks_direct_input(&self) -> bool {
+        self.blocks_direct_input
     }
 
     pub(crate) fn set_parent_owned_thread(&mut self) {
@@ -2812,7 +2806,10 @@ impl ChatComposer {
                 .connectors_snapshot
                 .as_ref()
                 .is_some_and(|snapshot| !snapshot.connectors.is_empty());
-        skills_ready || plugins_ready || connectors_ready || !self.cloud_account_skills.is_empty()
+        skills_ready
+            || plugins_ready
+            || connectors_ready
+            || !self.cloud_account_skills.entries.is_empty()
     }
 
     fn current_prefixed_token(
@@ -2879,7 +2876,12 @@ impl ChatComposer {
     /// bindable mention matches. The query-independent catalog built during that check is carried
     /// forward only when the selected target is also ambiguous.
     fn current_mention_target(&self) -> Option<MentionCompletionTarget> {
-        if !self.mentions_enabled() && !self.popups.refresh_cloud_plugins {
+        if self
+            .popups
+            .restricted_input_mode
+            .is_some_and(RestrictedInputMode::is_handoff)
+            || (!self.mentions_enabled() && !self.popups.refresh_cloud_plugins)
+        {
             return None;
         }
         let mentions: OnceCell<Vec<MentionItem>> = OnceCell::new();
@@ -4281,6 +4283,13 @@ impl ChatComposer {
                 }
             }
         }
+        if let ActivePopup::Command(popup) = &mut self.popups.active
+            && popup.model_command_description != self.popups.model_command_description
+        {
+            popup
+                .model_command_description
+                .clone_from(&self.popups.model_command_description);
+        }
     }
 
     /// Synchronize the legacy file-search popup with the current `@` token.
@@ -4416,6 +4425,7 @@ impl ChatComposer {
     fn mention_items(&self) -> Vec<MentionItem> {
         let mut mentions: Vec<_> = self
             .cloud_account_skills
+            .entries
             .iter()
             .filter(|skill| skill.plugin_name.is_none() || self.plugins_command_enabled)
             .map(MentionItem::from)
@@ -4643,12 +4653,8 @@ impl Renderable for ChatComposer {
         self.cursor_pos_with_options(area, ComposerRenderOptions::default())
     }
 
-    fn cursor_style(&self, _area: Rect) -> crossterm::cursor::SetCursorStyle {
-        if self.draft.textarea.uses_vim_insert_cursor() {
-            crossterm::cursor::SetCursorStyle::SteadyBar
-        } else {
-            crossterm::cursor::SetCursorStyle::DefaultUserShape
-        }
+    fn cursor_style(&self, _area: Rect) -> SetCursorStyle {
+        self.cursor_style_with_options(ComposerRenderOptions::default())
     }
 
     fn desired_height(&self, width: u16) -> u16 {
@@ -4671,6 +4677,24 @@ impl ChatComposer {
 }
 
 impl ChatComposer {
+    pub(super) fn cursor_style_with_options(
+        &self,
+        options: ComposerRenderOptions<'_>,
+    ) -> SetCursorStyle {
+        if options.footer.is_some_and(|footer| footer.is_interactive)
+            || self.draft.textarea.uses_vim_insert_cursor()
+        {
+            SetCursorStyle::SteadyBar
+        } else if !options.unfocused
+            && !self.query_active()
+            && self.draft.textarea.is_vim_normal_mode()
+        {
+            SetCursorStyle::SteadyBlock
+        } else {
+            SetCursorStyle::DefaultUserShape
+        }
+    }
+
     pub(crate) fn render_with_mask(&self, area: Rect, buf: &mut Buffer, mask_char: Option<char>) {
         self.render_with_options(area, buf, mask_char, ComposerRenderOptions::default());
     }
@@ -4802,7 +4826,7 @@ impl ChatComposer {
                         )
                     };
                     let right_line =
-                        if let Some(label) = self.footer.side_conversation_context_label.as_ref() {
+                        if let Some(label) = self.visible_side_conversation_context_label() {
                             Some(side_conversation_context_line(label))
                         } else if let Some(line) = self.shell_mode_footer_line() {
                             Some(line)
@@ -4877,7 +4901,11 @@ impl ChatComposer {
             let gray = crate::terminal_palette::best_color((128, 128, 128));
             if gray != Color::Reset {
                 block = block
-                    .borders(Borders::TOP | Borders::BOTTOM)
+                    .borders(if options.question_preview {
+                        Borders::BOTTOM
+                    } else {
+                        Borders::TOP | Borders::BOTTOM
+                    })
                     .border_style(gray);
             }
         }
@@ -5152,7 +5180,7 @@ mod tests {
         crate::terminal_palette::with_test_default_colors(/*colors*/ None, || {
             composer.draft.textarea.insert_str("Explain ");
             composer.draft.textarea.insert_element("@file.rs");
-            composer.set_remote_image_urls(vec!["https://example.com/image.png".to_string()]);
+            composer.set_remote_image_urls(vec![Arc::from("https://example.com/image.png")]);
             let mut buffer = Buffer::empty(area);
             composer.render(area, &mut buffer);
             insta::assert_snapshot!("missing_terminal_palette_composer", format!("{buffer:?}"));
@@ -5653,7 +5681,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         composer.set_text_content_with_mention_bindings(
-            "@sample plugin".to_string(),
+            "@sample @sample".to_string(),
             Vec::new(),
             Vec::new(),
             vec![MentionBinding {
@@ -5662,6 +5690,10 @@ mod tests {
                 path: "plugin://sample@test".to_string(),
             }],
         );
+        // An unbound chip from a replayed native mention must not consume the plugin.
+        let selected = composer.current_text_elements();
+        composer.draft.textarea.add_element_range(8..15).unwrap();
+        assert_eq!(composer.current_text_elements(), selected);
         let (result, _) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(result, InputResult::Submitted { .. }));
@@ -6588,46 +6620,44 @@ mod tests {
     }
 
     #[test]
-    fn vim_insert_uses_bar_cursor_style() {
-        use crate::render::renderable::Renderable;
-        use crossterm::cursor::SetCursorStyle;
-        use crossterm::event::KeyCode;
-        use crossterm::event::KeyEvent;
-        use crossterm::event::KeyModifiers;
-        use crossterm::queue;
-
-        let (tx, _rx) = unbounded_channel::<AppEvent>();
-        let sender = AppEventSender::new(tx);
-        let mut composer = ChatComposer::new(
-            /*has_input_focus*/ true,
-            sender,
-            /*enhanced_keys_supported*/ true,
-            "Ask Codex to do anything".to_string(),
-            /*disable_paste_burst*/ false,
-        );
-        let area = Rect::new(0, 0, 80, 10);
-        let style_output = |style| {
-            let mut output = Vec::new();
-            queue!(output, style).expect("queue cursor style");
-            output
-        };
-        let default = style_output(SetCursorStyle::DefaultUserShape);
-        let steady_bar = style_output(SetCursorStyle::SteadyBar);
-
-        assert_eq!(style_output(composer.cursor_style(area)), default,);
+    fn vim_cursor_style_tracks_draft_and_search_focus() {
+        let (mut composer, _rx) = new_test_composer();
+        let area = Rect::default();
+        let default = SetCursorStyle::DefaultUserShape;
+        assert_eq!(composer.cursor_style(area), default);
 
         composer.set_vim_enabled(/*enabled*/ true);
-        assert_eq!(style_output(composer.cursor_style(area)), default,);
+        assert_eq!(composer.cursor_style(area), SetCursorStyle::SteadyBlock);
+        let unfocused = ComposerRenderOptions {
+            unfocused: true,
+            ..Default::default()
+        };
+        assert_eq!(composer.cursor_style_with_options(unfocused), default);
 
-        composer.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
-        composer.set_text_content("hey".to_string(), Vec::new(), Vec::new());
-        assert_eq!(style_output(composer.cursor_style(area)), steady_bar);
+        composer.set_text_content("hey".into(), Vec::new(), Vec::new());
+        let styles = [
+            KeyCode::Char('i'),
+            KeyCode::Esc,
+            KeyCode::Char('/'),
+            KeyCode::Esc,
+            KeyCode::Char('R'),
+            KeyCode::Esc,
+        ]
+        .map(|key| {
+            composer.handle_key_event(key.into());
+            format!("{key:?} -> {:?}", composer.cursor_style(area))
+        });
+        insta::assert_snapshot!(styles.join("\n"), @"
+        Char('i') -> SteadyBar
+        Esc -> SteadyBlock
+        Char('/') -> DefaultUserShape
+        Esc -> SteadyBlock
+        Char('R') -> DefaultUserShape
+        Esc -> SteadyBlock
+        ");
 
-        composer.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(style_output(composer.cursor_style(area)), default,);
-
-        composer.handle_key_event(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
-        assert_eq!(style_output(composer.cursor_style(area)), default,);
+        composer.set_vim_enabled(/*enabled*/ false);
+        assert_eq!(composer.cursor_style(area), default);
     }
 
     #[test]
@@ -6687,8 +6717,8 @@ mod tests {
             "Ask Codex to do anything".to_string(),
             /*disable_paste_burst*/ false,
         );
-        let remote_image_url = "https://example.com/one.png".to_string();
-        composer.set_remote_image_urls(vec![remote_image_url.clone()]);
+        let remote_image_url = Arc::from("https://example.com/one.png");
+        composer.set_remote_image_urls(vec![Arc::clone(&remote_image_url)]);
         let text = "[Image #2] draft".to_string();
         let text_elements = vec![TextElement::new(
             (0.."[Image #2]".len()).into(),
@@ -6730,7 +6760,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
 
-        let remote_image_url = "https://example.com/one.png".to_string();
+        let remote_image_url = Arc::from("https://example.com/one.png");
         let local_image_path = PathBuf::from("/tmp/local-draft.png");
         composer.apply_history_entry(HistoryEntry::with_pending_and_remote(
             "[Image #2] draft".to_string(),
@@ -6740,7 +6770,7 @@ mod tests {
             )],
             vec![local_image_path.clone()],
             Vec::new(),
-            vec![remote_image_url.clone()],
+            vec![Arc::clone(&remote_image_url)],
         ));
 
         let restored_text = composer.current_text();
@@ -9421,8 +9451,8 @@ mod tests {
             /*enhanced_keys_supported*/ false,
             |composer| {
                 composer.set_remote_image_urls(vec![
-                    "https://example.com/one.png".to_string(),
-                    "https://example.com/two.png".to_string(),
+                    Arc::from("https://example.com/one.png"),
+                    Arc::from("https://example.com/two.png"),
                 ]);
                 composer.set_text_content("describe these".to_string(), Vec::new(), Vec::new());
             },
@@ -9433,8 +9463,8 @@ mod tests {
             /*enhanced_keys_supported*/ false,
             |composer| {
                 composer.set_remote_image_urls(vec![
-                    "https://example.com/one.png".to_string(),
-                    "https://example.com/two.png".to_string(),
+                    Arc::from("https://example.com/one.png"),
+                    Arc::from("https://example.com/two.png"),
                 ]);
                 composer.set_text_content("describe these".to_string(), Vec::new(), Vec::new());
                 composer.draft.textarea.set_cursor(/*pos*/ 0);
@@ -9526,7 +9556,8 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         composer.set_service_tier_commands_enabled(/*enabled*/ true);
-        composer.set_service_tier_commands(
+        composer.set_model_commands(
+            /*model_command_description*/ None,
             vec![ServiceTierCommand {
                 id: "priority".to_string(),
                 name: "fast".to_string(),
@@ -11078,8 +11109,8 @@ mod tests {
             "Ask Codex to do anything".to_string(),
             /*disable_paste_burst*/ false,
         );
-        let remote_image_url = "https://example.com/remote.png".to_string();
-        composer.set_remote_image_urls(vec![remote_image_url.clone()]);
+        let remote_image_url = Arc::from("https://example.com/remote.png");
+        composer.set_remote_image_urls(vec![Arc::clone(&remote_image_url)]);
         let path = PathBuf::from("/tmp/image1.png");
         composer.attach_image(path.clone());
 
@@ -11113,8 +11144,8 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         let remote_image_urls = vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ];
         composer.set_remote_image_urls(remote_image_urls.clone());
 
@@ -12574,8 +12605,8 @@ mod tests {
         );
 
         composer.set_remote_image_urls(vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ]);
 
         assert_eq!(composer.current_text(), "");
@@ -12595,8 +12626,8 @@ mod tests {
         );
 
         composer.set_remote_image_urls(vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ]);
         composer.attach_image(PathBuf::from("/tmp/local.png"));
 
@@ -12619,7 +12650,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
 
-        composer.set_remote_image_urls(vec!["https://example.com/one.png".to_string()]);
+        composer.set_remote_image_urls(vec![Arc::from("https://example.com/one.png")]);
         let base_text = "[Image #2] hello".to_string();
         let base_elements = vec![TextElement::new(
             (0.."[Image #2]".len()).into(),
@@ -12656,7 +12687,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
 
-        composer.set_remote_image_urls(vec!["https://example.com/one.png".to_string()]);
+        composer.set_remote_image_urls(vec![Arc::from("https://example.com/one.png")]);
         let (submitted_text, submitted_elements) = composer
             .prepare_submission_text(/*record_history*/ true)
             .expect("remote-only submission should be generated");
@@ -12677,8 +12708,8 @@ mod tests {
         );
 
         composer.set_remote_image_urls(vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ]);
         composer.attach_image(PathBuf::from("/tmp/local.png"));
         composer.draft.textarea.set_cursor(/*pos*/ 0);
@@ -12687,7 +12718,7 @@ mod tests {
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(
             composer.remote_image_urls(),
-            vec!["https://example.com/one.png".to_string()]
+            vec![Arc::<str>::from("https://example.com/one.png")]
         );
         assert_eq!(composer.current_text(), "[Image #2]");
         assert_eq!(
@@ -12697,7 +12728,7 @@ mod tests {
 
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
-        assert_eq!(composer.remote_image_urls(), Vec::<String>::new());
+        assert!(composer.remote_image_urls().is_empty());
         assert_eq!(composer.current_text(), "[Image #1]");
         assert_eq!(
             composer.attachments.local_images[0].placeholder,

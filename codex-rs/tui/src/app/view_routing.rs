@@ -284,6 +284,7 @@ impl ThreadView {
             }
             AppEvent::ConsolidateAgentMessage { .. }
             | AppEvent::ConsolidateProposedPlan(_)
+            | AppEvent::DiscardCloudFragment { .. }
             | AppEvent::CorrectFlushedAgentMessage { .. } => {
                 let cwd = self.chat_widget.config_ref().cwd.clone();
                 if self.apply_stream_event(&mut output, event, &cwd).finalizes {
@@ -347,11 +348,6 @@ impl ThreadView {
             {
                 return;
             }
-            AppEvent::CloudAccountSkillsLoaded { request_id, .. }
-                if self.chat_widget.pending_cloud_skills_refresh != Some(request_id) =>
-            {
-                return;
-            }
             AppEvent::PluginMentionsLoaded {
                 generation,
                 request_id,
@@ -398,6 +394,7 @@ impl ThreadView {
             | AppEvent::ScopedModelPicker { .. }
             | AppEvent::UpdateModel(_)
             | AppEvent::DisableUnavailableDaybreak { .. }
+            | AppEvent::SwitchToDaybreakModel { .. }
             | AppEvent::UpdateReasoningEffort(_)
             | AppEvent::UpdatePlanModeReasoningEffort(_)
             | AppEvent::PersistPlanModeReasoningEffort(_)
@@ -445,7 +442,6 @@ impl ThreadView {
             | AppEvent::FetchModels { .. }
             | AppEvent::ModelsLoaded { .. }
             | AppEvent::ApiKeyCompatModelsLoaded { .. }
-            | AppEvent::CloudAccountSkillsLoaded { .. }
             | AppEvent::RefreshCloudSkillPicker
             | AppEvent::RefreshCloudPluginPicker
             | AppEvent::RefreshPluginMentions

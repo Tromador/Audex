@@ -17,6 +17,7 @@ use crate::session_start::SessionStartOutcome;
 use crate::session_start::cancel_session_start;
 use crate::session_start::complete_session_start;
 use crate::unarchive_prompt::run_unarchive_prompt;
+use codex_protocol::config_types::SandboxMode;
 use color_eyre::eyre::ContextCompat;
 
 fn spawn_startup_thread_start(
@@ -174,7 +175,63 @@ pub(super) fn startup_model(
 }
 
 impl App {
-    /// Keep explicit local launch choices available for new sessions.
+    pub(super) fn retain_explicit_permission_overrides(&mut self) {
+        self.runtime_approval_policy_override = self
+            .runtime_approval_policy_override
+            .filter(|policy| matches!(policy, RuntimeApprovalPolicyOverride::Explicit(_)));
+        self.runtime_permission_profile_override = self
+            .runtime_permission_profile_override
+            .take()
+            .filter(|profile| {
+                profile.turn_override == RuntimePermissionProfileTurnOverride::LegacySandbox
+            });
+    }
+
+    pub(super) fn prepare_fresh_permission_overrides(&mut self, preset: Option<&Config>) {
+        self.retain_explicit_permission_overrides();
+        // Compare explicit launch restrictions across directories without replaying them on turns.
+        if self.app_server_target.uses_remote_workspace()
+            || self.runtime_permission_profile_override.is_some()
+        {
+            return;
+        }
+        let source = preset.unwrap_or(&self.config);
+        let layers = &source.config_layer_stack;
+        let guard = match source.permissions.active_permission_profile() {
+            Some(active) => {
+                // A rule supplied at launch may apply through an inherited profile.
+                let explicit = crate::resume_permissions::ResumePermissions::from_overrides(
+                    source,
+                    &self.harness_overrides,
+                );
+                !active.id.starts_with(':')
+                    && (explicit.profile
+                        || crate::app_server_session::launch_value(layers, "default_permissions")
+                            .and_then(toml::Value::as_str)
+                            == Some(active.id.as_str())
+                        || crate::app_server_session::launch_value(layers, "permissions")
+                            .is_some_and(|rules| rules.get(&active.id).is_some()))
+            }
+            None => {
+                let mode = self.harness_overrides.sandbox_mode.or_else(|| {
+                    let flags = &self.cli_kv_overrides;
+                    let (_, mode) = flags.iter().rfind(|(key, _)| key == "sandbox_mode")?;
+                    mode.clone().try_into().ok()
+                });
+                mode == Some(SandboxMode::WorkspaceWrite)
+                    || crate::app_server_session::launch_value(layers, "sandbox_workspace_write")
+                        .is_some()
+            }
+        };
+        if guard {
+            self.runtime_permission_profile_override = Some(RuntimePermissionProfileOverride {
+                turn_override: RuntimePermissionProfileTurnOverride::DirectoryGuard,
+                ..RuntimePermissionProfileOverride::from_config(source)
+            });
+        }
+    }
+
+    /// Retain the existing explicit overrides for resume and managed worktree forks.
     pub(super) fn remember_launch_permissions(&mut self) {
         if self.app_server_target.thread_params_mode()
             == crate::app_server_session::ThreadParamsMode::Remote
@@ -214,6 +271,13 @@ impl App {
             && (self.side_retention_enabled(tui) || self.scrollback_side_chats_enabled())
     }
 
+    /// A standalone Cloud session can change environments even without another host.
+    fn cloud_navigation_active(&self) -> bool {
+        self.config.features.enabled(Feature::TuiMultiBackend)
+            && (self.app_server_target == AppServerTarget::Cloud
+                || self.backend_registry.connected_cloud_owner().is_some())
+    }
+
     /// Apply queued app events before input can cross a backend or side-chat switch.
     pub(super) fn can_read_terminal_after_thread_switch(
         &self,
@@ -228,7 +292,7 @@ impl App {
                     // Apply earlier effort changes before a trial can switch models.
                     && self.presented_trial().is_none()
                     && !self.backtrack.revert_queued
-                    && !self.config.features.enabled(Feature::TuiMultiBackend)
+                    && !self.cloud_navigation_active()
                     && !self.side_retention_enabled(tui)
                     && self
                         .current_displayed_thread_id()
@@ -316,6 +380,30 @@ impl App {
                 .any(|event| matches!(event, ThreadBufferedEvent::Request(_))))
     }
 
+    /// Only an attached chat can keep the hint. Cloud previews get replaced by history.
+    pub(super) fn ready_for_migration_hint(&self) -> bool {
+        self.current_displayed_thread_id().is_some()
+            && self.pending_thread_switch_resets == 0
+            && !self.chat_widget.cloud_connection_pending()
+    }
+
+    fn probe_startup_colors(&mut self, tui: &mut tui::Tui) {
+        tui.probe_default_colors_after_protected_startup();
+        // Windows learns the background only after startup may have cached Mocha.
+        #[cfg(windows)]
+        self.apply_startup_palette();
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn apply_startup_palette(&mut self) {
+        if self.local_settings.tui.theme.is_none()
+            && crate::terminal_palette::default_bg().is_some()
+        {
+            self.restore_runtime_theme_from_config();
+            self.refresh_status_line();
+        }
+    }
+
     /// Wait until visible and queued startup decisions cannot consume a delayed OSC response.
     pub(super) fn ready_for_terminal_color_probe(&self, has_pending_app_events: bool) -> bool {
         !has_pending_app_events
@@ -343,16 +431,17 @@ impl App {
         session_selection: SessionSelection,
         initial_permission_config: Option<Box<Config>>,
         feedback: codex_feedback::CodexFeedback,
+        tui_log_dir: PathBuf,
         is_first_run: bool,
         should_prompt_windows_sandbox_nux_at_startup: bool,
         app_server_target: AppServerTarget,
-        state_db: Option<StateDbHandle>,
         environment_manager: Arc<EnvironmentManager>,
         startup_elapsed_before_app: Duration,
         startup_bootstrap: Option<AppServerBootstrap>,
         startup_hooks_browser: Option<HooksListEntry>,
         daemon_startup_warning: Option<String>,
         managed_daemon: bool,
+        daemon_update_task: &mut Option<JoinHandle<anyhow::Result<()>>>,
         mut startup_draft: StartupDraftPump,
         managed_worktree: Option<crate::ManagedTuiWorktree>,
         daemon_cli_executable: Option<AbsolutePathBuf>,
@@ -387,7 +476,11 @@ impl App {
             exit_info
         }
 
-        let (mut app_server, mut other_backends, backend_settings) = initial_backends.into_parts();
+        let super::backend_sessions::InitialBackendSessions {
+            initial: mut app_server,
+            others: mut other_backends,
+            mut cloud_discovery,
+        } = initial_backends;
         // Preserve singleton error propagation while releasing all sessions on multi-backend exits.
         macro_rules! startup_try {
             ($result:expr) => {
@@ -404,6 +497,7 @@ impl App {
         // Adopt actual launch ownership before constructing session-local preferences.
         startup_try!(tui.prepare_owned_screen(local_settings.tui.fullscreen_transcript));
         let mut local_settings = local_settings.for_tui(tui);
+        let mut gateway_notices_enabled = config.config_layer_stack.requirements().gateway_enrolled;
         let startup_started_at = Instant::now();
         if let SessionSelection::Resume(target) | SessionSelection::Fork(target) =
             &session_selection
@@ -575,8 +669,8 @@ impl App {
         let has_preset = initial_permission_config.is_some();
         launch_choices.select_startup_permissions(
             initial_permission_config.as_deref(),
-            startup_defaults.approval_policy,
-            bootstrap.allowed_approval_policies.as_deref(),
+            &startup_defaults,
+            Some(&bootstrap),
         );
         tracing::debug!(
             has_platform_family = app_server.app_server_platform_family().is_some(),
@@ -634,6 +728,14 @@ impl App {
         if let Some(connection) = &mut remote_connection {
             connection.is_managed_daemon = connection.is_local_daemon && managed_daemon;
         }
+        let mut check_daemon_update =
+            matches!(app_server_target, AppServerTarget::LocalDaemon { .. })
+                && config.check_for_update_on_startup
+                && config.features.enabled(Feature::DaemonUpdates)
+                && app_server.server_version().is_some_and(|server| {
+                    crate::update_versions::server_version_notice_kind(CODEX_CLI_VERSION, server)
+                        == Some(crate::update_versions::ServerVersionNoticeKind::Older)
+                });
         let initial_server_version_notice =
             if !matches!(app_server_target, AppServerTarget::Embedded) {
                 crate::status::remote_connection::pending_server_version_notice(
@@ -768,6 +870,14 @@ impl App {
                 &session_selection,
                 &initial_prompt,
                 &initial_images,
+            );
+        let mut offer_recap = matches!(&session_selection, SessionSelection::StartFresh)
+            && initial_prompt.is_none()
+            && initial_images.is_empty()
+            && tui.is_alt_screen_enabled()
+            && !crate::uses_remote_workspace_or_environment(
+                &app_server_target,
+                &environment_manager,
             );
         let thread_and_widget_started_at = Instant::now();
         let pending_startup_thread_start = matches!(
@@ -1212,14 +1322,6 @@ impl App {
                 history_cell::StartupWarningsCell::new(vec![warning]),
             )));
         }
-        // Automatic NFS detection is Linux-only; manual migration supports Unix.
-        #[cfg(target_os = "linux")]
-        if !app_server_target.uses_remote_workspace() {
-            tokio::spawn(startup_warnings::warn_about_nfs_migration(
-                config.sqlite_config().clone(),
-                app_event_tx.clone(),
-            ));
-        }
         let file_search =
             FileSearchManager::new(config.cwd.to_path_buf(), chat_widget.event_sender().clone());
         let runtime_keymap = RuntimeKeymap::for_session(
@@ -1264,7 +1366,6 @@ See the Codex keymap documentation for supported actions and examples."
             realtime_call_client: Arc::default(),
             launch_cwd,
             runtime_working_directory_override: None,
-            state_db,
             cli_kv_overrides,
             harness_overrides,
             loader_overrides,
@@ -1285,6 +1386,7 @@ See the Codex keymap documentation for supported actions and examples."
             status_line_invalid_items_warned: status_line_invalid_items_warned.clone(),
             terminal_title_invalid_items_warned: terminal_title_invalid_items_warned.clone(),
             feedback: feedback.clone(),
+            tui_log_dir: Arc::new(tui_log_dir.into()),
             feedback_audience,
             environment_manager,
             app_server_target,
@@ -1368,7 +1470,9 @@ See the Codex keymap documentation for supported actions and examples."
         }
         // The confirmed server settings own the first turn. Replaying a different
         // launch profile here could undo the preset. /new reloads the launch flags.
-        if !has_preset && !forking_thread {
+        if fresh_start || start_in_agents_overview {
+            app.prepare_fresh_permission_overrides(scoped.as_deref());
+        } else if !has_preset && !forking_thread {
             app.remember_launch_permissions();
         }
         if !tui.is_terminal_focused() {
@@ -1480,6 +1584,10 @@ See the Codex keymap documentation for supported actions and examples."
             resumed_welcome = None;
         }
         let mut pending_startup_draft = Some(startup_draft.into_draft());
+        offer_recap &= !pending_startup_submission
+            && !pending_startup_draft
+                .as_ref()
+                .is_some_and(|draft| draft.last_composer_activity_at.is_some());
         if app_event_rx.is_empty() && !app.has_queued_startup_protected_request() {
             app.chat_widget.restore_startup_input_when_ready(
                 &mut pending_startup_draft,
@@ -1489,7 +1597,7 @@ See the Codex keymap documentation for supported actions and examples."
 
         let mut terminal_color_probe_pending = true;
         if app.ready_for_terminal_color_probe(!app_event_rx.is_empty()) {
-            tui.probe_default_colors_after_protected_startup();
+            app.probe_startup_colors(tui);
             terminal_color_probe_pending = false;
         }
 
@@ -1571,37 +1679,98 @@ See the Codex keymap documentation for supported actions and examples."
         ) {
             backends.set_preference_key(app.selected_backend_id(), "local");
         }
-        for (&owner, settings) in &backend_settings {
-            if settings.target == AppServerTarget::Cloud {
-                backends.set_preference_key(owner, "cloud");
-            }
-        }
-        backends.settings = backend_settings;
 
         let mut parked_side_completions = HashMap::<_, Vec<AppEvent>>::new();
         let mut previous_view = app.chat_widget.view_id().clone();
+        let update_shutdown = CancellationToken::new();
+        let mut notice_owner = app.selected_backend_id();
+        let mut notice_poll_at = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut notice_fetch: Option<
+            futures::future::BoxFuture<
+                'static,
+                Result<codex_app_server_protocol::GetWorkspaceMessagesResponse>,
+            >,
+        > = Some(Box::pin(crate::gateway_organization_notice::read(
+            backends
+                .session_at(backends.registered_slot(notice_owner))
+                .request_handle(),
+        )));
+        let mut displayed_notice = None;
+
         let exit_reason_result = if let Some(exit_reason) = pre_loop_exit_reason {
             Ok(exit_reason)
         } else {
+            // Leave the hint for stderr if startup fails or the user exits from Agents.
+            let mut awaiting_first_chat = true;
             loop {
-                if managed_worktree.is_none() {
-                    app.release_abandoned_startup(&mut backends).await;
+                if awaiting_first_chat && app.ready_for_migration_hint() {
+                    awaiting_first_chat = false;
+                    if let Some(hint) = crate::startup_recovery::take_migration_hint() {
+                        app.insert_history_cell(
+                            tui,
+                            Box::new(history_cell::StartupWarningsCell::new(vec![hint])),
+                        );
+                    }
                 }
+                // Wait until startup RPCs have finished and we can reconnect after a restart.
+                if check_daemon_update
+                    && !app.pending_startup_thread_start
+                    && !app.reconnect.offline
+                {
+                    check_daemon_update = false;
+                    *daemon_update_task = Some(tokio::spawn(
+                        codex_app_server_daemon::request_background_update_check(
+                            update_shutdown.clone().cancelled_owned(),
+                        ),
+                    ));
+                }
+                if managed_worktree.is_some()
+                    && let Some((_, id)) = app.threads.overview.unused_startup_thread.take()
+                {
+                    // The startup session owns the explicitly requested worktree.
+                    app.threads.overview.established_tasks.insert(id);
+                    app.repaint_agents_overview();
+                }
+                app.release_abandoned_startup(&mut backends).await;
                 let displayed_owner = app.selected_backend_id();
                 let displayed_session = backends.registered_slot(displayed_owner);
                 app.refresh_model_policy(backends.session_at(displayed_session));
+                if notice_owner != displayed_owner {
+                    notice_owner = displayed_owner;
+                    app.chat_widget
+                        .sync_gateway_organization_notice(/*notice*/ None);
+                    displayed_notice = None;
+                    gateway_notices_enabled = false;
+                    notice_fetch = Some(Box::pin(crate::gateway_organization_notice::read(
+                        backends.session_at(displayed_session).request_handle(),
+                    )));
+                }
+                if let Some(params) = app
+                    .chat_widget
+                    .sync_gateway_organization_notice(displayed_notice.as_mut())
+                {
+                    let handle = backends.session_at(displayed_session).request_handle();
+                    tokio::spawn(async move {
+                        if let Err(error) =
+                            crate::gateway_organization_notice::dismiss(handle, params).await
+                        {
+                            tracing::warn!(%error, "could not save announcement dismissal");
+                        }
+                    });
+                }
                 if let Some(events) = parked_side_completions.remove(&displayed_owner) {
                     for event in events {
                         app.app_event_tx.send(event);
                     }
                 }
                 backends.replay_ready_side_startup(&app);
-                let multi_backend = app.config.features.enabled(Feature::TuiMultiBackend);
-                let draft = multi_backend.then(|| app.backend_draft()).flatten();
-                let next_backend = draft
-                    .is_some()
+                let multi_backend = app.cloud_navigation_active();
+                let alternate = (multi_backend && backends.is_listening(displayed_owner))
                     .then(|| backends.next_listening_backend(displayed_owner))
                     .flatten();
+                app.chat_widget.has_alternate_backend = alternate.is_some();
+                let draft = multi_backend.then(|| app.backend_draft()).flatten();
+                let next_backend = draft.and(alternate);
                 let current_label = next_backend.and_then(|_| {
                     backends.displayed_name(displayed_session, &app.app_server_target)
                 });
@@ -1801,15 +1970,44 @@ See the Codex keymap documentation for supported actions and examples."
                     crate::boxed_future!(app.open_archived(tui, &mut backends, key, verify)).await;
                 }
                 app.update_cloud_rows(tui, &backends);
-                let has_queued_thread_events = app.has_queued_thread_events();
+                let has_queued_thread_events = app.ready_thread_event().is_some();
                 let can_read_terminal =
                     app.can_read_terminal_after_thread_switch(tui, &app_event_rx);
+                let current_root = app.task_root;
                 let thread_view = app.thread_views.current_mut();
                 let control = select! {
+                    () = app.threads.overview.wait_for_blank_release(current_root) => AppRunControl::Continue,
                     (key, result) = app.agents_overview.cloud_rows.next() => {
                         crate::boxed_future!(app.finish_cloud_row(tui, &mut backends, key, result)).await;
                         AppRunControl::Continue
                     }
+                    _ = tokio::time::sleep_until(notice_poll_at), if gateway_notices_enabled
+                        && notice_fetch.is_none() && tui.is_terminal_focused() => {
+                        notice_fetch = Some(Box::pin(crate::gateway_organization_notice::read(backends.session_at(displayed_session).request_handle())));
+                        AppRunControl::Continue
+                    }
+                    response = async {
+                        match notice_fetch.as_mut() {
+                            Some(future) => future.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if notice_fetch.is_some() => {
+                        notice_fetch = None;
+                        notice_poll_at = tokio::time::Instant::now() + Duration::from_secs(60);
+                        gateway_notices_enabled = match &response {
+                            Ok(response) => response.gateway.is_some(),
+                            Err(_) => gateway_notices_enabled || crate::gateway_organization_notice::is_gateway_response(&response),
+                        };
+                        if let Ok(response) = response {
+                            let pending = crate::gateway_organization_notice::pending(response);
+                            if pending.as_ref().map(|notice| &notice.params)
+                                != displayed_notice.as_ref().map(|notice| &notice.params) {
+                                displayed_notice = pending;
+                            }
+                        }
+                        AppRunControl::Continue
+                    }
+
                     // Leave the previous frame visible and let other app work run between batches.
                     Some(transition) = std::future::ready(app.pending_input_drain), if app.pending_input_drain.is_some() => {
                         app.finish_thread_input_drain(tui, transition);
@@ -1827,6 +2025,14 @@ See the Codex keymap documentation for supported actions and examples."
                         app.daemon_restart = None;
                         if let Err(err) = result.unwrap_or_else(|err| Err(err.into())) {
                             app.chat_widget.add_error_message(format!("Could not restart the background server: {err:#}"));
+                        }
+                        AppRunControl::Continue
+                    }
+                    Some(result) = futures::future::OptionFuture::from(cloud_discovery.as_mut()) => {
+                        cloud_discovery = None;
+                        if let Some(backend) = result {
+                            let (client, config) = *backend;
+                            app.register_discovered_cloud(&mut backends, client, config);
                         }
                         AppRunControl::Continue
                     }
@@ -2003,11 +2209,19 @@ See the Codex keymap documentation for supported actions and examples."
                             }
                             AppRunControl::Continue
                         } else if let Some(crate::tui::TerminalInput::Event(event)) = event {
-                            if (matches!(
+                            if matches!(&event, TuiEvent::FocusGained) {
+                                notice_poll_at = tokio::time::Instant::now();
+                            }
+                            let is_input = matches!(
                                 &event,
                                 TuiEvent::Key(key)
                                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                            ) || matches!(&event, TuiEvent::Paste(_)))
+                            ) || matches!(&event, TuiEvent::Paste(_));
+                            if is_input {
+                                offer_recap = false;
+                                app.chat_widget.cancel_year_recap_check();
+                            }
+                            if is_input
                                 && !app.reconnect.offline
                                 && pending_startup_draft.is_none()
                                 && !waiting_for_initial_session_configured
@@ -2124,6 +2338,10 @@ See the Codex keymap documentation for supported actions and examples."
                                     break Err(err);
                                 }
                                 backends.resume_events(displayed_owner);
+                                // Reconnect retains the backend ID, so rediscover notices on the new connection.
+                                notice_fetch = Some(Box::pin(crate::gateway_organization_notice::read(
+                                    backends.session_at(displayed_session).request_handle(),
+                                )));
                                 waiting_for_initial_session_configured = app.pending_startup_thread_start;
                                 if app.pending_startup_thread_start {
                                     let server = backends.session_at(displayed_session);
@@ -2226,7 +2444,6 @@ See the Codex keymap documentation for supported actions and examples."
                             None => std::future::pending().await,
                         }
                     }, if !has_pending_app_events => {
-                        crate::session_log::log_commit_tick();
                         app.chat_widget.on_commit_tick();
                         AppRunControl::Continue
                     }
@@ -2259,10 +2476,21 @@ See the Codex keymap documentation for supported actions and examples."
                                 &mut pending_startup_submission,
                             );
                         }
+                        if offer_recap
+                            && pending_startup_draft.is_none()
+                            && !waiting_for_initial_session_configured
+                            && app.root_thread_id().is_some()
+                            && app.root_thread_id() == app.chat_widget.thread_id()
+                            && app_event_rx.is_empty()
+                            && !app.has_queued_startup_protected_request()
+                        {
+                            offer_recap = false;
+                            app.chat_widget.check_year_recap();
+                        }
                         if terminal_color_probe_pending
                             && app.ready_for_terminal_color_probe(!app_event_rx.is_empty())
                         {
-                            tui.probe_default_colors_after_protected_startup();
+                            app.probe_startup_colors(tui);
                             terminal_color_probe_pending = false;
                         }
                     }
@@ -2279,6 +2507,8 @@ See the Codex keymap documentation for supported actions and examples."
         }
         // Let the pending terminal poll unwind while the app server shuts down.
         tui.pause_events();
+        update_shutdown.cancel();
+        drop(cloud_discovery);
         app.chat_widget.cancel_image_paste();
         app.reconnect.cloud_resume = None;
         app.agents_overview.cloud_rows.reset();

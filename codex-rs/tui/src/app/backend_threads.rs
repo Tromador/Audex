@@ -388,7 +388,7 @@ impl App {
         {
             // A foreground stream may predate its settings snapshot. Once
             // parked it needs a new snapshot before local-only promotion.
-            channel.history_may_be_incomplete = true;
+            channel.mark_history_gap();
         }
         if self.threads.parked_stores.is_empty() {
             return;
@@ -459,6 +459,9 @@ impl App {
         let mut live = std::borrow::Cow::Borrowed(notification);
         if affects_stream && let Some(parked) = self.threads.parked_stores.get(&key) {
             let store = parked.store.lock().await;
+            if store.replays_discarded_fragment(notification) {
+                return;
+            }
             if store.preloaded && store.repeats_cloud_history(live.to_mut()) {
                 return;
             }

@@ -70,11 +70,13 @@ mod tests {
     use codex_utils_absolute_path::test_support::PathBufExt;
     use codex_utils_absolute_path::test_support::test_path_buf;
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
 
     #[test]
     fn redacts_mcp_success_result_and_removes_image_generation() {
         let mut thread = test_thread(vec![
             ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "agent-1".to_string(),
                 text: "kept".to_string(),
@@ -113,15 +115,17 @@ mod tests {
                 duration_ms: Some(8),
             },
             ThreadItemPayload::ImageGeneration(ImageGenerationItem {
+                saved_path_display: None,
+                saved_path_uri: None,
                 id: "ig-1".to_string(),
                 status: "completed".to_string(),
                 revised_prompt: Some("revised".to_string()),
                 image: GeneratedImageRef::Inline {
-                    result: "base64-result".to_string(),
+                    result: Arc::from("base64-result"),
                 },
                 transparent_background: None,
                 failure: None,
-                saved_path: Some(test_path_buf("/tmp/ig-1.png").abs()),
+                saved_path: Some(test_path_buf("/tmp/ig-1.png").abs().into()),
                 input_images: Vec::new(),
                 imagegen_request_id: None,
                 generation_id: None,
@@ -138,6 +142,7 @@ mod tests {
         assert_eq!(
             thread.turns[0].items[0].payload,
             ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "agent-1".to_string(),
                 text: "kept".to_string(),

@@ -284,6 +284,7 @@ impl App {
                 app_server,
                 &self.app_server_target,
                 &self.config.features,
+                thread_id,
                 tracked_ids.iter().copied(),
             )
             .await
@@ -376,14 +377,15 @@ impl App {
             .filter(|_| selected_profile.is_none())
             .filter(|profile| {
                 scope == RuntimePolicyOverrideScope::All
-                    || profile.turn_override == RuntimePermissionProfileTurnOverride::LegacySandbox
+                    || profile.turn_override != RuntimePermissionProfileTurnOverride::Preserve
             })
             .cloned();
         if let Some(profile) = profile.as_ref()
-            && profile
-                .active_permission_profile
-                .as_ref()
-                .is_some_and(|active| !active.id.starts_with(':'))
+            && (profile.turn_override == RuntimePermissionProfileTurnOverride::DirectoryGuard
+                || profile
+                    .active_permission_profile
+                    .as_ref()
+                    .is_some_and(|active| !active.id.starts_with(':')))
             && (!profile.matches_config(&config)
                 || config.permissions.profile_workspace_roots()
                     != self.config.permissions.profile_workspace_roots())
@@ -482,6 +484,7 @@ impl App {
             app_server,
             &self.app_server_target,
             &self.config.features,
+            thread_id,
             tracked_ids,
         )
         .await
@@ -495,7 +498,7 @@ impl App {
             .chat_widget
             .confirmed_permissions
             .as_ref()
-            .filter(|_| preserve_history && selected_profile.is_none())
+            .filter(|p| preserve_history && (selected_profile.is_none() || p.block_directory_fork))
             .cloned();
         if preserve_history && named_source {
             return self.working_directory_error(
@@ -522,6 +525,7 @@ impl App {
                 .permission_profile();
             let requirements = config.config_layer_stack.requirements();
             if policy_rejected
+                || parent.block_directory_fork
                 || restrictions
                     .file_system_sandbox_policy()
                     .has_denied_read_restrictions()
@@ -716,6 +720,8 @@ impl App {
             selected_profile,
         };
         if managed_worktree.is_some() {
+            let id = attach.started.session.thread_id;
+            self.threads.overview.established_tasks.insert(id);
             // Let the large synchronous ChatWidget constructor run on a fresh event-loop stack.
             // Keep the old config paired with the old widget until the continuation runs.
             self.startup_protected_input_boundary = true;

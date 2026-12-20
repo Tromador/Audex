@@ -1,7 +1,7 @@
 //! Convenience sender for app events and common outbound TUI commands.
 //!
 //! This wraps the raw channel so call sites can submit typed `AppCommand`s
-//! without duplicating event construction or session logging behavior.
+//! without duplicating event construction.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -24,7 +24,6 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app_event::AppEvent;
 use crate::backend_id::ThreadViewId;
-use crate::session_log;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ViewRouting {
@@ -186,6 +185,16 @@ impl AppEventSender {
         }
     }
 
+    /// Run an independent request on a worker and deliver its completion with this sender's
+    /// existing scope. The handler gets no future to await. For cancellable or ordered work,
+    /// keep ownership of the task with the feature that manages its lifetime.
+    pub(crate) fn send_when_ready(&self, event: impl Future<Output = AppEvent> + Send + 'static) {
+        let sender = self.clone();
+        tokio::spawn(async move {
+            sender.send(event.await);
+        });
+    }
+
     /// Send an event to the app event channel. If it fails, we swallow the
     /// error and log it.
     pub(crate) fn send(&self, event: AppEvent) {
@@ -203,15 +212,11 @@ impl AppEventSender {
                         | AppEvent::CompleteBackgroundCommand(_)
                         | AppEvent::ConsolidateAgentMessage { .. }
                         | AppEvent::ConsolidateProposedPlan(_)
+                        | AppEvent::DiscardCloudFragment { .. }
                         | AppEvent::CorrectFlushedAgentMessage { .. }
                 ))
         {
             return;
-        }
-        // Record inbound events for high-fidelity session replay.
-        // Avoid double-logging Ops; those are logged at the point of submission.
-        if !matches!(event, AppEvent::CodexOp(_)) {
-            session_log::log_inbound_app_event(&event);
         }
         if self.try_send_scoped(event).is_none() {
             tracing::error!("failed to send event: channel closed");

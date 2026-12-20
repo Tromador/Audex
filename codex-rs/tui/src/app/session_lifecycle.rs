@@ -704,12 +704,7 @@ impl App {
             self.add_agents_overview_error(error.to_string());
             return Ok(());
         }
-        if self
-            .threads
-            .overview
-            .pending_archives
-            .contains_key(&thread_id)
-        {
+        if self.threads.overview.blocks_open(&thread_id) {
             return Ok(());
         }
         if self
@@ -1598,7 +1593,7 @@ impl App {
         app_server: &mut AppServerSession,
         session_start_source: Option<ThreadStartSource>,
     ) -> Result<PreparedFreshSession> {
-        let (config, local_settings, choices) =
+        let (config, local_settings, mut choices) =
             crate::boxed_future!(self.load_new_session_config(app_server))
                 .await
                 .map_err(|err| {
@@ -1612,6 +1607,11 @@ impl App {
             Some((_, environment)) => CloudThreadStart::Saved(environment.id.clone()),
             None => CloudThreadStart::Project(self.backend_preference_context.local_cwd.as_deref()),
         };
+        let selected_profile = self.new_session_permission_selection();
+        // A same-directory picker edit supersedes selectors, retaining configured roots and rules.
+        if let Some(selection) = &selected_profile {
+            choices.apply_permission_selection(selection);
+        }
         let (started, thread) = crate::boxed_future!(app_server.start_thread_with_environment(
             crate::session_start::SessionStartConfig {
                 local_settings: &local_settings,
@@ -1629,6 +1629,12 @@ impl App {
         })?;
         self.claim_started_thread(app_server, started.session.thread_id)
             .await?;
+        if let Some(selection) = selected_profile {
+            self.threads
+                .overview
+                .selected_permission_profiles
+                .insert(started.session.thread_id, selection.profile_id);
+        }
         Ok(PreparedFreshSession {
             started,
             thread,
@@ -1727,7 +1733,7 @@ impl App {
         self.local_settings = local_settings;
         self.refresh_server_version_overview_notice(CODEX_CLI_VERSION);
         self.config = config;
-        self.remember_launch_permissions();
+        self.prepare_fresh_permission_overrides(/*preset*/ None);
 
         let name_error = if let Some(name) = new_thread_name {
             match app_server
@@ -2183,7 +2189,11 @@ impl App {
                 tui,
                 app_server,
                 &target_session,
-                super::resume_preparation::ResumeSource::Active,
+                if self.chat_widget.is_agent_turn_running() {
+                    super::resume_preparation::ResumeSource::DuringTurn
+                } else {
+                    super::resume_preparation::ResumeSource::Active
+                },
             )
             .await
         {
@@ -2269,7 +2279,7 @@ impl App {
         let refreshing_history = same_thread
             && !was_reconnecting
             && owned_channel.is_some_and(|channel| channel.history_may_be_incomplete);
-        let retained_input = (same_thread
+        let mut retained_input = (same_thread
             && owned_channel.is_some()
             && (refreshing_history
                 || was_reconnecting
@@ -2321,6 +2331,12 @@ impl App {
             self.capture_root_for_navigation().await;
         }
         let key = app_server.backend_id().thread(resumed_thread_id);
+        if let Some(input) = retained_input
+            .as_mut()
+            .or_else(|| self.threads.input_states.get_mut(&key))
+        {
+            input.reconcile_reopened_queue(resumed.turns.iter());
+        }
         self.detach_idle_threads_for_navigation(app_server, key)
             .await;
         self.local_settings = local_settings;
@@ -2384,6 +2400,8 @@ impl App {
                     let pending_settings = keep_blank_settings
                         .then(|| input.pending_thread_settings.take())
                         .flatten();
+                    // Only sessions that attempted automatic Cloud recovery support idle probes.
+                    let check_reopened_turn = input.reconnect_pending && resumed_turn_running;
                     let reconcile_input = refreshing_history
                         || !input.pending_steers.is_empty()
                         || input.has_unconfirmed_messages();
@@ -2403,6 +2421,12 @@ impl App {
                                 preserve_in_flight_turn,
                             },
                         );
+                    }
+                    if check_reopened_turn
+                        && (self.chat_widget.needs_cloud_receipt_scan()
+                            || self.chat_widget.has_queued_follow_up_messages())
+                    {
+                        self.ensure_cloud_idle_check(app_server, resumed_thread_id);
                     }
                     if let Some(settings) = pending_settings {
                         self.chat_widget.on_thread_settings_updated(settings);

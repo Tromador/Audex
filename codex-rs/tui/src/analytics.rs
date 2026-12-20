@@ -57,6 +57,14 @@ use sections::Section;
 use sections::SectionState;
 use sections::SectionStates;
 
+pub(crate) fn member_usage_hidden() -> bool {
+    #[cfg(test)]
+    if crate::test_support::HIDE_MEMBER_USAGE.try_get().is_ok() {
+        return true;
+    }
+    codex_statsig::Gate::new("codex-hide-member-usage").is_enabled()
+}
+
 pub(crate) struct AnalyticsView {
     clock_format: crate::clock_format::ClockFormat,
     model_names: std::collections::HashMap<String, String>,
@@ -151,9 +159,6 @@ impl AnalyticsView {
             .into_iter()
             .map(|model| (model.model, model.display_name))
             .collect();
-        self.plan.enabled = config
-            .features
-            .enabled(codex_features::Feature::AnalyticsPlanHistory);
         self.connection = Some((config, handle, frame));
         self.is_done = false;
         self.show_help = false;

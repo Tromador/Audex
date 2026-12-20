@@ -21,8 +21,10 @@ use ratatui::style::Modifier;
 use super::App;
 use super::thread_views::ThreadView;
 use crate::app_event::AppEvent;
+use crate::app_server_session::AppServerSession;
 use crate::custom_terminal::osc8_hyperlink_parts;
 use crate::terminal_hyperlinks::ReaderLink;
+use crate::transcript_view::TranscriptView;
 use crate::transcript_view::ViewAction;
 use crate::tui::PointerShape;
 use crate::tui::Tui;
@@ -41,12 +43,14 @@ impl App {
         let buffer = tui.terminal.previous_buffer();
         if self.hovered_sidebar_target(previous_position)
             != self.hovered_sidebar_target(current_position)
-            || [previous_position, current_position]
-                .into_iter()
-                .flatten()
-                .any(|point| self.transcript_view.has_document_link_at(point))
-            || self.hover_target_area(self.hover_pointer(tui, previous), buffer)
-                != self.hover_target_area(self.hover_pointer(tui, current), buffer)
+            || [previous, current].into_iter().flatten().any(|mouse| {
+                matches!(
+                    self.transcript_link_at(mouse),
+                    Some(ReaderLink::Document(_))
+                )
+            })
+            || self.hover_target_areas(self.hover_pointer(tui, previous), buffer)
+                != self.hover_target_areas(self.hover_pointer(tui, current), buffer)
         {
             tui.frame_requester().schedule_frame();
         }
@@ -62,11 +66,11 @@ impl App {
         })
     }
 
-    pub(super) fn hover_target_area(
+    pub(super) fn hover_target_areas(
         &self,
         mouse: Option<MouseEvent>,
         buf: &Buffer,
-    ) -> Option<Rect> {
+    ) -> Option<Vec<Rect>> {
         let mouse = mouse?;
         let point = Position::new(mouse.column, mouse.row);
         if !buf.area.contains(point) {
@@ -85,26 +89,33 @@ impl App {
                         && self.chat_widget.centered_dialog().is_none()))
                 && let Some(area) = self.transcript_view.disclosure_hover_area(point)
             {
-                return Some(area);
+                return Some(vec![area]);
             }
             if let Some(area) = self.chat_widget.warning_notice_at(point) {
-                return Some(area);
+                return Some(vec![area]);
             }
         }
         if !ordinary_input {
             return None;
         }
-        if self.chat_widget.status_line_area().contains(point)
-            || ((passive || !self.transcript_view.is_select_mode())
-                && self.transcript_link_at(mouse).is_some())
-        {
-            painted_link_area(buf, point)
-        } else {
-            None
+        if self.chat_widget.status_line_area().contains(point) {
+            return painted_link_area(buf, point).map(|area| vec![area]);
         }
+        if !passive && self.transcript_view.is_select_mode() {
+            return None;
+        }
+        let view = self.link_view_at(mouse)?;
+        view.reader_link_at(point.x, point.y)?;
+        painted_link_area(buf, point)?;
+        Some(view.link_areas_at(point))
     }
 
     pub(super) fn transcript_link_at(&self, mouse: MouseEvent) -> Option<ReaderLink> {
+        self.link_view_at(mouse)?
+            .reader_link_at(mouse.column, mouse.row)
+    }
+
+    fn link_view_at(&self, mouse: MouseEvent) -> Option<&TranscriptView> {
         if !mouse.modifiers.is_empty()
             && !mouse
                 .modifiers
@@ -116,7 +127,7 @@ impl App {
             && area.contains((mouse.column, mouse.row).into())
             && let Some(pane) = self.sidebar()
         {
-            return pane.visible_link_at(mouse.column, mouse.row);
+            return pane.visible_link_view();
         }
         let view = if let Some(panes) = self.conversation_frame.side_pane()
             && panes.passive.contains((mouse.column, mouse.row).into())
@@ -129,12 +140,13 @@ impl App {
         } else {
             &self.transcript_view
         };
-        view.reader_link_at(mouse.column, mouse.row)
+        Some(view)
     }
 
     pub(super) fn handle_passive_transcript_event(
         &mut self,
         tui: &mut Tui,
+        server: &AppServerSession,
         id: ThreadId,
         event: &TuiEvent,
     ) -> bool {
@@ -163,15 +175,27 @@ impl App {
         let Some(action) = action else {
             return false;
         };
-        if let Some((count, result)) = view.copy_action(
+        let selected = matches!(event, TuiEvent::Mouse(mouse) if matches!(mouse.kind, Drag(Left) | Up(Left)))
+            && view.has_selection_range();
+        let copied = view.copy_action(
             tui,
             cells,
             &action,
             crate::clipboard_copy::CopyFormat::Markdown,
-        ) {
+        );
+        // A drag in the other chat takes ownership of the next copy shortcut.
+        if selected {
+            let current = self.thread_views.current_mut();
+            current.transcript_view.end_select_mode();
+            current.end_transcript_selection();
+            current.chat_widget.clear_composer_selection();
+        }
+        if let Some((count, result)) = copied {
             self.transcript_view.show_copy_feedback(&result, count);
         } else if let ViewAction::OpenLink(url) = action {
             self.open_url_in_browser(url);
+        } else if let ViewAction::OpenDocument(link) = action {
+            self.open_transcript_link(tui, server, id, link);
         } else if let ViewAction::OpenAgent(agent) = action
             && let Some(backend) = agent_links
         {
@@ -188,6 +212,7 @@ impl App {
     pub(super) fn continue_passive_link_drag(
         &mut self,
         tui: &mut Tui,
+        server: &AppServerSession,
         event: &TuiEvent,
     ) -> color_eyre::eyre::Result<bool> {
         let Some((id, area)) = self.passive_link_drag else {
@@ -205,6 +230,7 @@ impl App {
                     }
                     return Ok(false);
                 }
+                TuiEvent::FocusGained => return Ok(false),
                 TuiEvent::Mouse(mouse) if mouse.kind == Moved => return Ok(false),
                 TuiEvent::Mouse(mouse)
                     if matches!(mouse.kind, Drag(Left) | Up(Left) | ScrollUp | ScrollDown) =>
@@ -221,7 +247,7 @@ impl App {
                         .side_pane()
                         .is_some_and(|panes| panes.passive_thread == id && panes.passive == area)
                     {
-                        self.handle_passive_transcript_event(tui, id, event);
+                        self.handle_passive_transcript_event(tui, server, id, event);
                         if mouse.kind == Up(Left) {
                             self.passive_link_drag = None;
                         }

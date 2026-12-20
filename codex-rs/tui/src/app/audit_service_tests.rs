@@ -88,6 +88,7 @@ async fn audit_completion_preserves_pending_question_answer_and_normal_queue_ord
                         moderation: None,
                         memory_citation: None,
                         delivery: None,
+                        file_environment: None,
                         questions: Some(vec![AsyncUserInputQuestion {
                             title: "Which environment?".into(),
                             options: None,
