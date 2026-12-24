@@ -4,6 +4,7 @@ use super::service::{self, AuditService, Reviewer, ReviewerSelection};
 use anyhow::{Context, Result, ensure};
 use codex_app_server_protocol::*;
 use codex_core::{ThreadManager, config::Config};
+use codex_protocol::mcp::CallToolResult;
 use futures::future::BoxFuture;
 use std::path::Path;
 use std::sync::{
@@ -90,9 +91,14 @@ impl AuditRpc {
         })
     }
 
-    /// Reject remote targets before a run or reviewer exists. The originating
+    /// Read-only preflight before a run or reviewer exists. The originating
     /// Codex thread owns the already-authenticated hosted Apps connection.
-    async fn check_zen_storage_path(&self, path: &str, origin: Option<&str>) -> Result<bool> {
+    async fn call_zen_storage_tool(
+        &self,
+        path: &str,
+        origin: Option<&str>,
+        tool_name: &str,
+    ) -> Result<CallToolResult> {
         let origin = origin.context("Zen Storage audit requires an originating Codex thread")?;
         let thread_id = codex_protocol::ThreadId::from_string(origin)?;
         let thread = self
@@ -111,22 +117,25 @@ impl AuditRpc {
             .context("could not discover Zen Storage tools")?;
         let mut matching = catalogue.tools.iter().filter(|tool| {
             tool.callable_namespace.ends_with("__zen_storage")
-                && matches!(
-                    tool.callable_name.as_str(),
-                    "get_file_info" | "_get_file_info"
-                )
+                && tool
+                    .callable_name
+                    .strip_prefix('_')
+                    .unwrap_or(&tool.callable_name)
+                    == tool_name
         });
         let raw_name = matching
             .next()
-            .context("Zen Storage get_file_info is unavailable in the Codex Apps catalogue")?
+            .with_context(|| {
+                format!("Zen Storage {tool_name} is unavailable in the Codex Apps catalogue")
+            })?
             .tool
             .name
             .as_ref();
         ensure!(
             matching.next().is_none(),
-            "Zen Storage get_file_info is ambiguous in the Codex Apps catalogue"
+            "Zen Storage {tool_name} is ambiguous in the Codex Apps catalogue"
         );
-        let response = thread
+        thread
             .call_mcp_tool(
                 "codex_apps",
                 None,
@@ -135,12 +144,15 @@ impl AuditRpc {
                 None,
             )
             .await
-            .with_context(|| format!("Zen Storage preflight failed for {path}"))?;
-        let value = serde_json::to_value(&response)?;
-        let detail = value["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
+    }
+
+    async fn check_zen_storage_path(&self, path: &str, origin: Option<&str>) -> Result<bool> {
+        let response = self
+            .call_zen_storage_tool(path, origin, "get_file_info")
+            .await?;
+        let detail = response
+            .content
+            .iter()
             .filter_map(|item| item["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
@@ -203,11 +215,12 @@ impl AuditRpc {
                 ensure!(cwd.is_absolute(), "cwd must be absolute");
                 let input = match params.input {
                     AuditInput::Paths { paths } => {
-                        let paths = paths
+                        let supplied = paths;
+                        let paths = supplied
                             .iter()
                             .map(|path| {
-                                if service::targets::is_zen_storage_path(Path::new(path)) {
-                                    std::path::PathBuf::from(path)
+                                if let Some(path) = service::targets::normalize_zen_storage_path(Path::new(path)) {
+                                    path
                                 } else {
                                     codex_utils_absolute_path::AbsolutePathBuf::resolve_path_against_base(path, cwd).to_path_buf()
                                 }
@@ -218,7 +231,7 @@ impl AuditRpc {
                             .any(|path| service::targets::is_zen_storage_path(path))
                         {
                             let mut remote_directories = Vec::with_capacity(paths.len());
-                            for path in &paths {
+                            for (path, original) in paths.iter().zip(&supplied) {
                                 let kind = if service::targets::is_zen_storage_path(path) {
                                     Some(
                                         self.check_zen_storage_path(
@@ -226,7 +239,7 @@ impl AuditRpc {
                                                 .context("Zen Storage path is not UTF-8")?,
                                             params.origin_thread_id.as_deref(),
                                         )
-                                        .await?,
+                                        .await.with_context(|| format!("check Zen Storage metadata for audit target {original}"))?,
                                     )
                                 } else {
                                     None
@@ -243,17 +256,18 @@ impl AuditRpc {
                     }
                     AuditInput::Snippet { name, text } => service::Input::Snippet { name, text },
                 };
+                let origin = params.origin_thread_id.as_deref();
                 let guidance = match (params.guidance, params.guidance_text) {
                     (Some(_), Some(_)) => {
                         anyhow::bail!("Supply only one of guidance and guidanceText")
                     }
-                    (Some(path), None) => {
-                        let path =
-                            codex_utils_absolute_path::AbsolutePathBuf::resolve_path_against_base(
-                                path, cwd,
-                            );
-                        Some(std::fs::read_to_string(path)?)
-                    }
+                    (Some(path), None) => Some(
+                        read_guidance_file(&path, cwd, |path| async move {
+                            self.call_zen_storage_tool(&path, origin, "read_text_file")
+                                .await
+                        })
+                        .await?,
+                    ),
                     (None, text) => text,
                 };
                 let brief = params.brief;
@@ -384,6 +398,53 @@ impl AuditRpc {
             }
             _ => anyhow::bail!("not an audit request"),
         }
+    }
+}
+
+/// Both sources produce the same literal guidance. A remote error is propagated
+/// before a run exists and must never fall back to the host filesystem.
+async fn read_guidance_file<F, Fut>(path: &str, cwd: &Path, read_remote: F) -> Result<String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<CallToolResult>>,
+{
+    if let Some(remote) = service::targets::normalize_zen_storage_path(Path::new(path)) {
+        let read = async {
+            let response =
+                read_remote(remote.to_str().expect("normalised UTF-8 path").into()).await?;
+            let text = response
+                .content
+                .iter()
+                .filter_map(|item| {
+                    (item["type"] == "text")
+                        .then(|| item["text"].as_str())
+                        .flatten()
+                })
+                .collect::<Vec<_>>();
+            ensure!(
+                response.is_error != Some(true),
+                "Zen Storage read_text_file failed: {}",
+                text.join("\n")
+            );
+            if let Some(text) = response
+                .structured_content
+                .as_ref()
+                .and_then(|value| value["content"].as_str())
+            {
+                return Ok(text.to_owned());
+            }
+            ensure!(
+                !text.is_empty() && text.len() == response.content.len(),
+                "Zen Storage read_text_file returned no complete text"
+            );
+            Ok(text.concat())
+        };
+        read.await
+            .with_context(|| format!("read guidance file {path} through Zen Storage"))
+    } else {
+        let resolved =
+            codex_utils_absolute_path::AbsolutePathBuf::resolve_path_against_base(path, cwd);
+        std::fs::read_to_string(resolved).with_context(|| format!("read guidance file {path}"))
     }
 }
 

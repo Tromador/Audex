@@ -1,4 +1,5 @@
 //! Resolving a target never opens it or reads directory entries.
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use serde::Deserialize;
@@ -40,7 +41,21 @@ pub fn is_zen_storage_path(path: &Path) -> bool {
         return false;
     };
     let bytes = path.as_bytes();
-    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Normalise only drive-absolute paths; Linux filenames keep literal backslashes.
+pub fn normalize_zen_storage_path(path: &Path) -> Option<PathBuf> {
+    is_zen_storage_path(path).then(|| {
+        PathBuf::from(
+            path.to_str()
+                .expect("checked UTF-8 drive path")
+                .replace('\\', "/"),
+        )
+    })
 }
 
 impl Targets {
@@ -70,10 +85,13 @@ pub fn resolve_mixed(paths: &[PathBuf], remote_directories: &[Option<bool>]) -> 
         working_directories: Vec::new(),
     };
     for (supplied, remote_directory) in paths.iter().zip(remote_directories) {
-        let (path, directory) = if is_zen_storage_path(supplied) {
-            let is_directory = remote_directory
-                .ok_or_else(|| anyhow::anyhow!("Zen Storage target was not checked"))?;
-            let path = supplied.clone();
+        let (path, directory) = if let Some(path) = normalize_zen_storage_path(supplied) {
+            let is_directory = remote_directory.with_context(|| {
+                format!(
+                    "check Zen Storage metadata for audit target {}: target was not checked",
+                    supplied.display()
+                )
+            })?;
             let directory = if is_directory {
                 path.clone()
             } else {
@@ -86,17 +104,10 @@ pub fn resolve_mixed(paths: &[PathBuf], remote_directories: &[Option<bool>]) -> 
         } else {
             ensure!(
                 remote_directory.is_none(),
-                "unexpected Zen Storage metadata for local path"
+                "resolve audit target {}: unexpected Zen Storage metadata for local path",
+                supplied.display()
             );
-            let path = std::fs::canonicalize(supplied)?;
-            let directory = if std::fs::metadata(&path)?.is_dir() {
-                path.clone()
-            } else {
-                path.parent()
-                    .ok_or_else(|| anyhow::anyhow!("target has no containing directory"))?
-                    .to_path_buf()
-            };
-            (path, directory)
+            resolve_local(supplied, &LivePaths)?
         };
         targets.paths.push(path);
         if !targets.working_directories.contains(&directory) {
@@ -113,20 +124,35 @@ fn resolve_with(paths: &[PathBuf], lookup: &impl PathLookup) -> Result<Targets> 
         working_directories: Vec::new(),
     };
     for supplied in paths {
-        let path = lookup.canonicalise(supplied)?;
-        let directory = if lookup.is_directory(&path)? {
-            path.clone()
-        } else {
-            path.parent()
-                .ok_or_else(|| anyhow::anyhow!("target has no containing directory"))?
-                .to_path_buf()
-        };
+        let (path, directory) = resolve_local(supplied, lookup)?;
         targets.paths.push(path);
         if !targets.working_directories.contains(&directory) {
             targets.working_directories.push(directory);
         }
     }
     Ok(targets)
+}
+
+fn resolve_local(supplied: &Path, lookup: &impl PathLookup) -> Result<(PathBuf, PathBuf)> {
+    let path = lookup
+        .canonicalise(supplied)
+        .with_context(|| format!("canonicalise audit target {}", supplied.display()))?;
+    let directory = if lookup
+        .is_directory(&path)
+        .with_context(|| format!("stat audit target {}", supplied.display()))?
+    {
+        path.clone()
+    } else {
+        path.parent()
+            .with_context(|| {
+                format!(
+                    "resolve containing directory for audit target {}",
+                    supplied.display()
+                )
+            })?
+            .to_path_buf()
+    };
+    Ok((path, directory))
 }
 
 #[cfg(test)]
@@ -138,8 +164,14 @@ mod tests {
     fn zen_storage_dispatch_keeps_drive_paths_opaque() -> Result<()> {
         assert!(is_zen_storage_path(Path::new("O:/src/repo")));
         assert!(is_zen_storage_path(Path::new("g:/My Drive/source")));
-        assert!(!is_zen_storage_path(Path::new("O:\\src")));
+        assert!(is_zen_storage_path(Path::new("O:\\src")));
         assert!(!is_zen_storage_path(Path::new("/home/stef/source")));
+        assert!(!is_zen_storage_path(Path::new(r"O:relative")));
+        assert!(!is_zen_storage_path(Path::new(r"\\server\share")));
+        assert_eq!(
+            normalize_zen_storage_path(Path::new(r"/tmp/literal\name")),
+            None
+        );
         let paths = vec![
             PathBuf::from("O:/source.rs"),
             PathBuf::from("G:/My Drive/project"),
@@ -151,6 +183,60 @@ mod tests {
             vec![PathBuf::from("O:/"), PathBuf::from("G:/My Drive/project")]
         );
         assert!(targets.local_working_directories().is_empty());
+        let targets = resolve_mixed(&[r"P:\My Drive\source.rs".into()], &[Some(false)])?;
+        assert_eq!(targets.paths, vec![PathBuf::from("P:/My Drive/source.rs")]);
+        assert_eq!(
+            targets.working_directories,
+            vec![PathBuf::from("P:/My Drive")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn later_local_failures_identify_the_operation_and_supplied_target() -> Result<()> {
+        struct Lookup(bool);
+        impl PathLookup for Lookup {
+            fn canonicalise(&self, path: &Path) -> std::io::Result<PathBuf> {
+                if self.0 && path == Path::new("later") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "lookup sentinel",
+                    ));
+                }
+                Ok(Path::new("/source").join(path))
+            }
+            fn is_directory(&self, path: &Path) -> std::io::Result<bool> {
+                if !self.0 && path == Path::new("/source/later") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "lookup sentinel",
+                    ));
+                }
+                Ok(true)
+            }
+        }
+        for (canonicalise, operation) in [(true, "canonicalise"), (false, "stat")] {
+            let error =
+                resolve_with(&["first".into(), "later".into()], &Lookup(canonicalise)).unwrap_err();
+            assert_eq!(error.to_string(), format!("{operation} audit target later"));
+            assert!(format!("{error:#}").contains("lookup sentinel"));
+            assert!(error.downcast_ref::<std::io::Error>().is_some());
+        }
+        let temp = tempfile::tempdir()?;
+        let missing = temp.path().join("later-missing");
+        let error = resolve_mixed(
+            &["P:/remote".into(), temp.path().into(), missing.clone()],
+            &[Some(true), None, None],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("canonicalise audit target {}", missing.display())
+        );
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
         Ok(())
     }
 

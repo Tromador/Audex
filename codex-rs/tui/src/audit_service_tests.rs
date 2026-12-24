@@ -50,6 +50,71 @@ async fn list_origin_controls_picker_without_changing_page_or_pagination() {
 fn fixture_run() -> AuditRun {
     serde_json::from_value(json!({"runId":"run","targets":["source"],"createdAt":"time","reviewers":[],"complete":false,"summary":null,"sourceNotice":"Source may have changed"})).unwrap()
 }
+
+#[test]
+fn pasted_windows_targets_and_guidance_survive_shell_parsing() {
+    let command = r#"P:\tarballs\RE-UE4SS\deps\first\Helpers --brief "Establish the correctness and portability baseline of the Helpers dependency before further native Linux implementation. Identify existing defects on both platforms, distinguish incomplete Linux functionality from incorrect implementation, and identify Windows behaviour that should be corrected before being reproduced on Linux." --guidance P:\tarballs\Helpers_Guidance.md"#;
+    let AuditAction::Start(args) = parse_command(command).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        args.input,
+        AuditInput::Paths {
+            paths: vec![r"P:\tarballs\RE-UE4SS\deps\first\Helpers".into()]
+        }
+    );
+    assert_eq!(
+        args.guidance.as_deref(),
+        Some(r"P:\tarballs\Helpers_Guidance.md")
+    );
+    assert_eq!(args.brief, shlex::split(command).unwrap()[2]);
+    for (path, expected) in [
+        (r#""P:\My Drive\Helpers""#, r"P:\My Drive\Helpers"),
+        (r"'P:\My Drive\Helpers'", r"P:\My Drive\Helpers"),
+        (r#""P:\My Drive\""#, r"P:\My Drive\"),
+        ("P:/tarballs/Helpers", "P:/tarballs/Helpers"),
+        (r#""P:/My Drive/Helpers""#, "P:/My Drive/Helpers"),
+    ] {
+        let AuditAction::Start(args) = parse_command(&format!("{path} --guidance {path}")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            args.input,
+            AuditInput::Paths {
+                paths: vec![expected.into()]
+            }
+        );
+        assert_eq!(args.guidance.as_deref(), Some(expected));
+    }
+    let AuditAction::Start(args) = parse_command(r"-- --guidance P:\Helpers").unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        args.input,
+        AuditInput::Paths {
+            paths: vec!["--guidance".into(), r"P:\Helpers".into()]
+        }
+    );
+    assert_eq!(args.guidance, None);
+}
+
+#[test]
+fn linux_shell_escapes_literal_text_and_option_values_are_unchanged() {
+    for command in [
+        r#"/tmp/one\ two '/tmp/literal\name' --guidance /tmp/notes\ file.md"#,
+        r#"source --brief "P:\$literal\"quote" --guidance-text 'P:\literal\text'"#,
+        r"source --with P:\preset --reviewer P:\model --brief P:\free\text",
+        r#"--snippet "P:\\literal" --name P:\filename"#,
+        "source \\\n --brief 'two words' # comment\n --guidance notes",
+        "list --offset 20",
+        r"read P:\run",
+    ] {
+        assert_eq!(split_command(command), shlex::split(command), "{command}");
+    }
+    assert!(parse_command(r#""P:\unclosed"#).is_err());
+}
+
 #[test]
 fn command_paths_snippet_selections_presets_and_removed_tools() {
     for command in [

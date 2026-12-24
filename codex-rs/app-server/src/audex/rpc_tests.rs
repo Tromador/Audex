@@ -320,6 +320,94 @@ async fn rpc_uses_run_files_for_all_shapes_guidance_and_all_read_views() -> Resu
 }
 
 #[tokio::test]
+async fn remote_guidance_reads_complete_text_and_propagates_fake_failures() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let literal = "  é漢🙂\n\nKeep every line.\n".repeat(4096);
+    for path in [r"P:\My Drive\Guidance.md", "P:/My Drive/Guidance.md"] {
+        for structured in [false, true] {
+            let text = read_guidance_file(path, temp.path(), |normalized| {
+                assert_eq!(normalized, "P:/My Drive/Guidance.md");
+                let response = json!({
+                    "content": [{"type":"text", "text": if structured { "display wrapper" } else { &literal }}],
+                    "structuredContent": if structured { json!({"content":literal}) } else { Value::Null },
+                });
+                async move { Ok(serde_json::from_value(response)?) }
+            }).await?;
+            assert_eq!(text, literal);
+        }
+        for response in [
+            Err(anyhow::anyhow!("transport sentinel")),
+            Ok(serde_json::from_value(
+                json!({"isError":true,"content":[{"type":"text","text":"remote permission sentinel"}],"structuredContent":{"content":"GUIDANCE_MUST_NOT_LEAK"}}),
+            )?),
+            Ok(serde_json::from_value(
+                json!({"content":[{"type":"image","data":"GUIDANCE_MUST_NOT_LEAK"}]}),
+            )?),
+        ] {
+            let error = read_guidance_file(path, temp.path(), |_| async move { response })
+                .await
+                .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(&format!("read guidance file {path} through Zen Storage")));
+            assert!(message.contains("sentinel") || message.contains("no complete text"));
+            assert!(!message.contains("GUIDANCE_MUST_NOT_LEAK"));
+        }
+    }
+    std::fs::write(temp.path().join("local.md"), &literal)?;
+    let text = read_guidance_file("local.md", temp.path(), |_| async {
+        panic!("local guidance called Zen Storage")
+    })
+    .await?;
+    assert_eq!(text, literal);
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_failures_identify_paths_and_never_create_a_run() -> Result<()> {
+    let f = Fixture::new()?;
+    let source = f.home.path().join("source");
+    std::fs::write(&source, "source")?;
+    let base = json!({"input":{"type":"paths","paths":[source]},"cwd":f.home.path(),"brief":"brief","reviewers":[{"route":"native","model":"good"}]});
+    for (role, operation, path) in [
+        ("audit target", "canonicalise", "later-missing"),
+        (
+            "audit target",
+            "check Zen Storage metadata",
+            r"P:\later-missing",
+        ),
+        ("guidance file", "read", "missing-guidance.md"),
+        ("guidance file", "read", r"P:\Helpers_Guidance.md"),
+    ] {
+        let mut params = base.clone();
+        if role == "audit target" {
+            params["input"]["paths"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(path));
+        } else {
+            params["guidance"] = json!(path);
+        }
+        let message = f
+            .request("audit/start", params)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains(role) && message.contains(operation) && message.contains(path),
+            "{message}"
+        );
+        if path.starts_with("P:") {
+            assert!(message.contains("originating Codex thread"), "{message}");
+        } else {
+            assert!(message.contains("os error 2"), "{message}");
+        }
+    }
+    assert_eq!(f.fake.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(f.request("audit/list", json!({})).await?["runs"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn inline_guidance_is_literal_and_conflicting_sources_never_start_a_run() -> Result<()> {
     let f = Fixture::new()?;
     let filename = "review notes.md";

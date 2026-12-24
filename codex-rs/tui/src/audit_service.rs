@@ -83,8 +83,76 @@ pub(crate) enum AuditOrigin {
     Model,
 }
 
+/// Protect pasted drive paths only where the command expects a filename. All
+/// other words still use shlex's ordinary quoting and escaping rules.
+fn split_command(args: &str) -> Option<Vec<String>> {
+    let mut rest = args;
+    let mut parts = Vec::new();
+    let mut options = true;
+    let mut option_value = None;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '\t', '\n']);
+        if rest.starts_with('#') {
+            rest = rest.find('\n').map_or("", |end| &rest[end..]);
+            continue;
+        }
+        if rest.is_empty() {
+            break;
+        }
+        let prefix = rest.strip_prefix(['\'', '"']).unwrap_or(rest).as_bytes();
+        let drive_path = option_value.unwrap_or(true)
+            && prefix.len() >= 3
+            && prefix[0].is_ascii_alphabetic()
+            && prefix[1] == b':'
+            && matches!(prefix[2], b'/' | b'\\');
+        let mut word = String::new();
+        let mut quote = None;
+        let mut chars = rest.char_indices();
+        let mut end = rest.len();
+        while let Some((index, ch)) = chars.next() {
+            match ch {
+                ' ' | '\t' | '\n' if quote.is_none() => {
+                    end = index;
+                    break;
+                }
+                '\\' if quote != Some('\'') => {
+                    word.push('\\');
+                    if drive_path {
+                        word.push('\\');
+                    } else if let Some((_, escaped)) = chars.next() {
+                        word.push(escaped);
+                    }
+                    continue;
+                }
+                '\'' | '"' if quote == Some(ch) => quote = None,
+                '\'' | '"' if quote.is_none() => quote = Some(ch),
+                _ => {}
+            }
+            word.push(ch);
+        }
+        rest = &rest[end..];
+        let parsed = shlex::split(&word)?;
+        for value in parsed {
+            if parts.is_empty() && matches!(value.as_str(), "list" | "read" | "cancel" | "retry") {
+                return shlex::split(args);
+            }
+            if option_value.take().is_none() && options {
+                match value.as_str() {
+                    "--" => options = false,
+                    "--guidance" => option_value = Some(true),
+                    "--with" | "--reviewer" | "--brief" | "--guidance-text" | "--snippet"
+                    | "--name" => option_value = Some(false),
+                    _ => {}
+                }
+            }
+            parts.push(value);
+        }
+    }
+    Some(parts)
+}
+
 pub(crate) fn parse_command(args: &str) -> Result<AuditAction, String> {
-    let parts = shlex::split(args).ok_or("Unclosed quote in /audit command")?;
+    let parts = split_command(args).ok_or("Unclosed quote in /audit command")?;
     let mut input = parts.iter().map(String::as_str);
     let first = input
         .next()
