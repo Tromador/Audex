@@ -12,6 +12,7 @@ use strum_macros::IntoStaticStr;
 pub enum SlashCommand {
     Audit,
     Claude,
+    Both,
     // DO NOT ALPHA-SORT! Enum order is presentation order in the popup, so
     // more frequently used commands should be listed first.
     Model,
@@ -100,6 +101,9 @@ impl SlashCommand {
         match self {
             SlashCommand::Audit => "open active audit controls or start an isolated source audit",
             SlashCommand::Claude => "talk to Claude in this conversation; optionally --model MODEL",
+            SlashCommand::Both => {
+                "ask Codex and Claude one question; alone, open earlier originals"
+            }
             SlashCommand::Config => "configure Codex preferences",
             SlashCommand::Feedback => "send logs to maintainers or save a ZIP",
             SlashCommand::New => "start a new chat during a conversation",
@@ -188,6 +192,7 @@ impl SlashCommand {
             self,
             SlashCommand::Review
                 | SlashCommand::Claude
+                | SlashCommand::Both
                 | SlashCommand::Audit
                 | SlashCommand::Model
                 | SlashCommand::Permissions
@@ -244,7 +249,7 @@ impl SlashCommand {
     pub(crate) fn requires_dispatch_validation(self) -> bool {
         matches!(
             self,
-            Self::Fork | Self::Review | Self::New | Self::Resume | Self::Claude
+            Self::Fork | Self::Review | Self::New | Self::Resume | Self::Claude | Self::Both
         )
     }
 
@@ -283,6 +288,7 @@ impl SlashCommand {
     pub fn available_during_task(self) -> bool {
         match self {
             SlashCommand::Claude
+            | SlashCommand::Both
             | SlashCommand::Delete
             | SlashCommand::Fork
             | SlashCommand::Worktree

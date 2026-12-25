@@ -753,6 +753,19 @@ impl CodexThread {
         result.await.map_err(|_| CodexErr::InternalAgentDied)?
     }
 
+    /// Submits an ordinary turn, or one that an external participant answers as well.
+    /// The latter needs an idle thread and never steers a running turn.
+    pub async fn start_or_steer_turn_with(
+        &self,
+        request: TurnInputRequest,
+        external: Option<codex_protocol::protocol::ExternalConversationExecution>,
+    ) -> CodexResult<TurnInputSubmission> {
+        match external {
+            Some(execution) => self.start_external_conversation(request, execution).await,
+            None => self.start_or_steer_turn(request).await,
+        }
+    }
+
     /// Starts a regular turn only when the thread is idle.
     ///
     /// Core declines the input without recording or enqueueing it when idle

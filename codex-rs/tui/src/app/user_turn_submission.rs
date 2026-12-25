@@ -21,6 +21,7 @@ pub(super) async fn try_submit_user_turn(
         cloud_submission,
         client_user_message_id,
         audit_comparison,
+        both,
         ..
     } = op
     else {
@@ -44,6 +45,15 @@ pub(super) async fn try_submit_user_turn(
             },
         );
     }
+    let claude = both.as_ref().map(|request| crate::both::ClaudeRoute {
+        message: request.message.clone(),
+        model: request.model.clone(),
+        audit: crate::claude::audit_context(
+            request.audit.as_deref(),
+            request.no_audit,
+            app.audits.reports.active_id(thread_id),
+        ),
+    });
     let is_user_prompt = *turn_trigger == "user"
         && matches!(
             cloud_submission,
@@ -89,6 +99,7 @@ pub(super) async fn try_submit_user_turn(
             intent,
             &mut active,
             audit_context,
+            claude,
             preflight,
             start_settings,
         )

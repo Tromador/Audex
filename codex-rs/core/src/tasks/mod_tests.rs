@@ -991,6 +991,7 @@ async fn external_conversation_retains_complete_attributed_evidence_without_samp
     let task = super::external_conversation::ExternalConversationTask::new(
         codex_protocol::protocol::ExternalConversationExecution {
             attribution: "Claude (fixture-model)".into(),
+            both_question: None,
             ready,
             response,
         },
@@ -1054,6 +1055,7 @@ async fn external_conversation_interrupt_closes_host_response_without_sampling()
             super::external_conversation::ExternalConversationTask::new(
                 codex_protocol::protocol::ExternalConversationExecution {
                     attribution: "Claude (fixture)".into(),
+                    both_question: None,
                     ready,
                     response,
                 },

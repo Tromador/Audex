@@ -175,6 +175,7 @@ async fn interrupt_reply_waits_for_the_requested_turn(
                 turn,
                 /*app_server_client_name*/ None,
                 /*app_server_client_version*/ None,
+                /*external*/ None,
             )
             .await
             .expect("start turn")

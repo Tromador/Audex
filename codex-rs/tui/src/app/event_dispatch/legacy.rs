@@ -2421,6 +2421,9 @@ impl App {
                 }
             }
             AppEvent::AuditReport { thread_id, report } => self.enqueue_audit_report(thread_id, report).await,
+            AppEvent::OpenBothOriginals { thread_id } => {
+                Box::pin(self.open_both_originals(app_server, thread_id)).await;
+            }
             AppEvent::AuditHistorySelected { thread_id, run_id } => {
                 return self.open_audit_history(tui, app_server, thread_id, run_id).await;
             }

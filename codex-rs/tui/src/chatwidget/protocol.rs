@@ -268,6 +268,7 @@ impl ChatWidget {
                     .has_replayed_cloud_text(&notification.turn_id, &notification.item_id)
                     && !self.is_realtime_delegated_reasoning_turn(&notification.turn_id)
                     && !self.is_audit_review_turn(&notification.turn_id)
+                    && !self.is_both_turn(&notification.turn_id)
                     && (from_replay
                         || !self.is_realtime_delegated_agent_item(
                             &notification.turn_id,
@@ -367,7 +368,9 @@ impl ChatWidget {
                             };
                         self.on_stream_error(message, error.additional_details);
                     }
-                } else if from_replay || !safety_recourse::defer_error(self, &notification) {
+                } else if !self.defers_both_error(&notification)
+                    && (from_replay || !safety_recourse::defer_error(self, &notification))
+                {
                     // Drafts are restored after replay. A rejected steer leaves the turn running.
                     if !matches!(
                         notification.error.codex_error_info,
@@ -647,6 +650,10 @@ impl ChatWidget {
                 }
             }
         }
+        self.finish_both_turn(
+            &notification.turn,
+            replay_kind.map_or(ThreadItemRenderSource::Live, ThreadItemRenderSource::Replay),
+        );
         match notification.turn.status {
             TurnStatus::Completed => {
                 let last_agent_message = final_agent_message(
@@ -679,9 +686,10 @@ impl ChatWidget {
                 self.flush_generated_images(&notification.turn.id);
                 let completion = self.completion_cell(&notification.turn, replay_kind);
                 let review_turn = self.is_audit_review_turn(&notification.turn.id);
+                let both_turn = self.is_both_turn(&notification.turn.id);
                 self.on_task_complete(
                     last_agent_message
-                        .filter(|_| !review_turn)
+                        .filter(|_| !review_turn && !both_turn)
                         .map(|(_, text)| text.to_owned()),
                     completion,
                     replay_kind.is_some(),
@@ -778,6 +786,7 @@ impl ChatWidget {
                 if delegated
                     || self.is_realtime_delegated_reasoning_turn(&notification.turn_id)
                     || self.is_audit_review_turn(&notification.turn_id)
+                    || self.is_both_turn(&notification.turn_id)
                     || self
                         .transcript
                         .has_replayed_cloud_text(&notification.turn_id, &id)
@@ -884,6 +893,11 @@ impl ChatWidget {
             }),
             ThreadItemPayload::EnteredReviewMode { review, .. } if replay_kind.is_none() => {
                 self.enter_review_mode_with_hint(review, /*from_replay*/ false);
+            }
+            item if crate::both::is_record(&item) => {
+                let source = replay_kind
+                    .map_or(ThreadItemRenderSource::Live, ThreadItemRenderSource::Replay);
+                self.both_item(&notification.turn_id, &item, source);
             }
             _ => {}
         }

@@ -1,4 +1,5 @@
 mod admission;
+mod both;
 mod compact;
 mod lifecycle;
 mod regular;

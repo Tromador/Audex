@@ -561,8 +561,11 @@ impl Session {
                 .as_ref()
                 .and_then(ActiveTurn::task)
                 .is_some_and(|task| {
-                    task.kind == TaskKind::Regular
-                        && task.turn_context.sub_id == turn_context.sub_id
+                    // Codex samples in an external conversation only to answer `/both`.
+                    matches!(
+                        task.kind,
+                        TaskKind::Regular | TaskKind::ExternalConversation
+                    ) && task.turn_context.sub_id == turn_context.sub_id
                 })
         };
         if is_active_regular_turn {

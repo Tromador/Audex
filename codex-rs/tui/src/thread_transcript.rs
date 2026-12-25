@@ -174,7 +174,7 @@ pub(crate) fn thread_items_to_transcript_cells(
     let visualizations = MessageVisualizations::new(config, thread_id);
     let mut cells: TranscriptCells = Vec::new();
     let mut pending = None;
-    for item in items {
+    for item in crate::both::without_repeats(items) {
         if matches!(item, ThreadItemPayload::Reasoning { .. })
             && let Some(group) = &mut pending
         {
@@ -328,7 +328,9 @@ fn item_to_cells(
             }
         }
         ThreadItemPayload::FunctionCallOutput { .. } => {
-            if let Some(cell) = DeliveredPromptCell::from_tool_output(&item) {
+            if let Some(record) = crate::both::record(&item) {
+                cells.extend(crate::both::cells(&record, cwd).into_iter().map(Arc::from));
+            } else if let Some(cell) = DeliveredPromptCell::from_tool_output(&item) {
                 cells.push(Arc::new(cell));
             }
         }

@@ -235,7 +235,7 @@ fn visible_export_items(turns: Vec<Turn>) -> Vec<ThreadItemPayload> {
         let hidden_nested_review_turn = previous_turn.as_ref().is_some_and(|previous| {
             crate::app_backtrack::is_hidden_nested_review_turn(previous, &turn)
         });
-        for item in turn.item_payloads().cloned() {
+        for item in crate::both::without_repeats(turn.item_payloads().cloned()) {
             match item {
                 ThreadItemPayload::EnteredReviewMode { .. }
                 | ThreadItemPayload::ExitedReviewMode { .. } => {

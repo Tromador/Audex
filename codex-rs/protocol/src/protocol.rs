@@ -700,6 +700,9 @@ impl AdditionalContextEntry {
 #[derive(Debug)]
 pub struct ExternalConversationExecution {
     pub attribution: String,
+    /// Set for `/both`: Codex answers the submitted input in this turn as well, alongside
+    /// the external response. This is the question without its command.
+    pub both_question: Option<String>,
     pub ready: oneshot::Sender<()>,
     pub response: oneshot::Receiver<std::result::Result<String, String>>,
 }

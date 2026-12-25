@@ -2490,6 +2490,7 @@ impl AppServerSession {
         output_schema: Option<serde_json::Value>,
         cyber_access_program: Option<codex_app_server_protocol::CyberAccessProgram>,
         cloud_selection: Option<&user_message_submission::CloudTurnSettings>,
+        claude: Option<crate::both::ClaudeRoute>,
     ) -> Result<TurnStartResponse> {
         let mut params = TurnStartParams {
             thread_id: thread_id.to_string(),
@@ -2518,6 +2519,24 @@ impl AppServerSession {
             selection.apply(&mut params);
         }
         let request_id = self.next_request_id();
+        if let Some(claude) = claude {
+            let response: codex_app_server_protocol::ThreadBothResponse = self
+                .request_handle
+                .request_typed(ClientRequest::ThreadBoth {
+                    request_id,
+                    params: codex_app_server_protocol::ThreadBothParams {
+                        turn: params,
+                        claude_message: claude.message,
+                        claude_model: claude.model,
+                        claude_audit: claude.audit,
+                    },
+                })
+                .await
+                .wrap_err("thread/both failed in TUI")?;
+            return Ok(TurnStartResponse {
+                turn: response.turn,
+            });
+        }
         self.request_handle
             .request_typed(ClientRequest::TurnStart { request_id, params })
             .await
@@ -3990,6 +4009,10 @@ mod reasoning_defaults_tests;
 mod workspace_roots_tests;
 
 #[cfg(test)]
+#[path = "app_server_session/both_tests.rs"]
+mod both_tests;
+
+#[cfg(test)]
 #[path = "app_server_session/prompt_history_tests.rs"]
 mod prompt_history_tests;
 
@@ -4678,6 +4701,7 @@ mod tests {
                 Some(output_schema.clone()),
                 Some(CyberAccessProgram::DaybreakBlue.into()),
                 /*cloud_selection*/ None,
+                /*claude*/ None,
             ),
             async {
                 let command = commands.recv().await.expect("cloud turn start");

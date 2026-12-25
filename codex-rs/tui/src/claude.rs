@@ -1,7 +1,7 @@
 //! Parse leading route options only; the message remains literal conversation text.
 pub(crate) const USAGE: &str = "Usage: /claude [--model MODEL] [--audit RUN_ID | --no-audit] <message> (uses the active audit when selected; --audit overrides it for this turn, --no-audit uses ordinary conversation)";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Request {
     pub model: Option<String>,
     pub audit: Option<String>,

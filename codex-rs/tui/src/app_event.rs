@@ -350,6 +350,10 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
         args: String,
     },
+    /// Offer the original replies of this conversation's `/both` turns.
+    OpenBothOriginals {
+        thread_id: ThreadId,
+    },
     AuditMenuLoaded {
         thread_id: ThreadId,
         run: codex_app_server_protocol::AuditRun,

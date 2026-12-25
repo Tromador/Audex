@@ -119,6 +119,8 @@ pub(crate) enum AppCommand {
     UserTurn {
         /// Retained evidence is attached privately at submission, never as visible input.
         audit_comparison: Option<uuid::Uuid>,
+        /// Claude's part of a `/both` turn. The items are Codex's.
+        both: Option<crate::claude::Request>,
         turn_trigger: &'static str,
         cloud_submission: CloudSubmissionIntent,
         client_user_message_id: String,
@@ -252,6 +254,7 @@ impl AppCommand {
     ) -> Self {
         Self::UserTurn {
             audit_comparison: None,
+            both: None,
             turn_trigger,
             cloud_submission,
             client_user_message_id,

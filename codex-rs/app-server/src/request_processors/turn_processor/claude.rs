@@ -1,8 +1,25 @@
 //! Explicit subscription conversation admission. Never enters audit execution.
 use super::*;
-use codex_app_server_protocol::{ThreadClaudeParams, ThreadClaudeResponse, ThreadItemPayload};
+#[cfg(target_os = "linux")]
+use crate::audex::rpc::{AuditDiscussion, SessionTurn};
+#[cfg(target_os = "linux")]
+use crate::audex::service::claude::conversation;
+use codex_app_server_protocol::{
+    ThreadBothParams, ThreadBothResponse, ThreadClaudeParams, ThreadClaudeResponse,
+    ThreadItemPayload,
+};
+use codex_protocol::audex_both::{BothRecord, COMMAND_PREFIX};
 use codex_protocol::protocol::ExternalConversationExecution;
 use codex_protocol::turn_input::TurnInputSubmission;
+
+/// Standing context rather than a note about one message: unchanged context is
+/// sent once, and stays in the conversation when an ordinary turn follows.
+const BOTH_NOTICE: &str = "\
+An operator message that starts with `/both` goes to you and to Claude separately. In that turn, \
+answer the question yourself as you would any other message, ignoring the command and its \
+options. Claude's reply isn't available to you while you answer: don't wait for it, look for it \
+or guess at it. When both of you have finished, it is added to this conversation for later turns, \
+and the operator sees both replies or a summary of them.";
 
 impl TurnRequestProcessor {
     pub(crate) async fn thread_claude(
@@ -20,8 +37,6 @@ impl TurnRequestProcessor {
         }
         #[cfg(target_os = "linux")]
         {
-            use crate::audex::rpc::{AuditDiscussion, SessionTurn};
-            use crate::audex::service::claude::conversation;
             if params.message.trim().is_empty() {
                 return Err(invalid_request(
                     "Usage: /claude [--model MODEL] [--audit RUN_ID] <message>",
@@ -30,52 +45,13 @@ impl TurnRequestProcessor {
             let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
             self.ensure_direct_input_allowed(request_id, thread.as_ref())
                 .await?;
-            if thread.config_snapshot().await.ephemeral {
-                return Err(invalid_request(
-                    "Claude conversation requires a persistent Codex thread",
-                ));
-            }
-            let root = self.config.codex_home.join("audex");
-            // Resolve the audit's reviewer before admission, so an unusable
-            // selection is reported without starting a turn.
-            let evidence = params
-                .audit
-                .as_deref()
-                .map(|run| {
-                    let id = uuid::Uuid::parse_str(run)?;
-                    let directory = root.join("runs").join(id.to_string());
-                    let discussion = crate::audex::rpc::audit_discussion(
-                        &root,
-                        &directory,
-                        params.model.clone(),
-                    )?;
-                    Ok::<_, anyhow::Error>((directory, discussion))
-                })
-                .transpose()
-                .map_err(|e| invalid_request(format!("Retained audit: {e}")))?;
-            let model = match &evidence {
-                Some((_, discussion)) => discussion.selection().model.clone(),
-                None => conversation::selected_model(&root, params.model)
-                    .map_err(|e| invalid_request(e.to_string()))?,
-            };
-            let attribution = evidence.as_ref().map_or_else(
-                || format!("Claude ({model})"),
-                |(_, discussion)| discussion.attribution(),
-            );
-            let session_turn = match &evidence {
-                Some((_, AuditDiscussion::Session { attempt, .. })) => Some(
-                    SessionTurn::acquire(attempt)
-                        .map_err(|e| invalid_request(format!("Retained audit: {e:#}")))?,
-                ),
-                _ => None,
-            };
-            let display = match &evidence {
-                Some(_) => format!(
-                    "/claude --model {model} --audit {} {}",
-                    params.audit.as_deref().unwrap_or_default(),
-                    params.message
-                ),
-                None => format!("/claude --model {model} {}", params.message),
+            let claude = self
+                .prepare_claude(&thread, params.message, params.model, params.audit.clone())
+                .await?;
+            let (model, message) = (claude.model.clone(), &claude.message);
+            let display = match &params.audit {
+                Some(audit) => format!("/claude --model {model} --audit {audit} {message}"),
+                None => format!("/claude --model {model} {message}"),
             };
             let request =
                 TurnInputRequest::user_input(vec![codex_protocol::user_input::UserInput::Text {
@@ -86,13 +62,7 @@ impl TurnRequestProcessor {
                     turn_trigger: Some("claude_conversation".into()),
                     ..Default::default()
                 });
-            let (ready, started) = oneshot::channel();
-            let (mut response, result) = oneshot::channel();
-            let execution = ExternalConversationExecution {
-                attribution,
-                ready,
-                response: result,
-            };
+            let (execution, core) = claude.execution(/*both_question*/ None);
             let submission = thread
                 .start_external_conversation(request, execution)
                 .await
@@ -102,92 +72,271 @@ impl TurnRequestProcessor {
                     "Claude conversation requires an idle thread; finish or cancel the current turn first",
                 ));
             };
-            let execution_model = model.clone();
-            let execution_turn = turn_id.clone();
-            // Disconnection does not replay or cancel a daemon-owned turn. Core's
-            // response receiver is the lifetime authority, including explicit interrupt.
-            tokio::spawn(async move {
-                let work = async {
-                    started
-                        .await
-                        .map_err(|_| anyhow::anyhow!("Claude turn stopped before submission"))?;
-                    // Preserve M3's post-start hydration: new threads have no durable
-                    // history until Core starts their first turn.
-                    let mut turns = if thread.config_snapshot().await.history_mode
-                        == codex_protocol::protocol::ThreadHistoryMode::Paginated
-                    {
-                        history_reader
-                            .paginated_thread_full_turns(thread_id)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("{}", e.message))?
-                    } else {
-                        let history = thread.load_history(true).await?;
-                        build_legacy_api_turns_from_rollout_items(&history.items)
-                    };
-                    turns.retain(|turn| turn.id != execution_turn);
-                    match evidence {
-                        Some((
-                            directory,
-                            AuditDiscussion::Session {
-                                selection, session, ..
-                            },
-                        )) => {
-                            let Some(mut delivery) = session_turn else {
-                                anyhow::bail!("Claude reviewer session was not reserved");
-                            };
-                            let thread = thread_id.to_string();
-                            let (turns, scope) = unseen(turns, delivery.position(&thread));
-                            let assignment = serde_json::json!({
-                                "discussion": visible_discussion(turns, &execution_turn),
-                                "discussion_scope": scope,
-                                "operator_message": params.message,
-                            });
-                            let reply = crate::audex::rpc::claude_resume(
-                                &root,
-                                &directory,
-                                &selection,
-                                &session,
-                                assignment,
-                                delivery.first(),
-                            )
-                            .await?;
-                            // The reply stands either way; a lost position only
-                            // means the next turn may repeat some dialogue.
-                            if let Err(error) = delivery.delivered(thread, execution_turn) {
-                                tracing::warn!(
-                                    "Claude discussion position was not saved: {error:#}"
-                                );
-                            }
-                            Ok(reply)
-                        }
-                        Some((directory, AuditDiscussion::Reports { selection, .. })) => {
-                            crate::audex::rpc::claude_conversation(
-                                &root,
-                                &directory,
-                                &selection,
-                                visible_discussion(turns, &execution_turn),
-                                &params.message,
-                            )
-                            .await
-                        }
-                        None => {
-                            conversation::run(
-                                &root,
-                                &execution_model,
-                                visible_discussion(turns, &execution_turn),
-                                &params.message,
-                            )
-                            .await
-                        }
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    _ = response.closed() => {},
-                    result = work => { let _ = response.send(result.map_err(|e| format!("Claude: {e}"))); }
-                }
-            });
+            claude.run(core, thread, thread_id, turn_id.clone(), history_reader);
             Ok(Some(ThreadClaudeResponse { turn_id, model }.into()))
+        }
+    }
+
+    /// Codex takes an ordinary turn while Claude answers the same message on the
+    /// `thread/claude` route. Core keeps each reply from the other until both settle.
+    pub(crate) async fn thread_both(
+        &self,
+        request_id: ConnectionRequestId,
+        params: ThreadBothParams,
+        app_server_client_name: Option<String>,
+        app_server_client_version: Option<String>,
+        history_reader: ThreadRequestProcessor,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                request_id,
+                params,
+                app_server_client_name,
+                app_server_client_version,
+                history_reader,
+            );
+            return Err(invalid_request(
+                "Claude subscription conversation requires the existing Linux client route",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let ThreadBothParams {
+                mut turn,
+                claude_message: message,
+                claude_model: model,
+                claude_audit: audit,
+            } = params;
+            let marked = turn.input.iter().any(|input| {
+                matches!(input, V2UserInput::Text { text, .. } if text.starts_with(COMMAND_PREFIX))
+            });
+            if message.trim().is_empty() || !marked {
+                return Err(invalid_request(
+                    "Usage: /both [--model MODEL] [--audit RUN_ID] <message>",
+                ));
+            }
+            validate_user_input_image_urls(&turn.input)?;
+            let (thread_id, thread) = self.load_thread(&turn.thread_id).await?;
+            let claude = self.prepare_claude(&thread, message, model, audit).await?;
+            turn.additional_context.get_or_insert_default().insert(
+                "audex_both".into(),
+                AdditionalContextEntry {
+                    value: BOTH_NOTICE.into(),
+                    kind: AdditionalContextKind::Application,
+                    name: None,
+                },
+            );
+            let (execution, core) = claude.execution(Some(claude.message.clone()));
+            let response = self
+                .turn_start_inner(
+                    request_id,
+                    turn,
+                    app_server_client_name,
+                    app_server_client_version,
+                    Some(execution),
+                )
+                .await?;
+            let turn_id = response.turn.id.clone();
+            claude.run(core, thread, thread_id, turn_id, history_reader);
+            Ok(Some(
+                ThreadBothResponse {
+                    turn: response.turn,
+                }
+                .into(),
+            ))
+        }
+    }
+
+    /// Resolves the audit's reviewer before admission, so an unusable selection
+    /// is reported without starting a turn.
+    #[cfg(target_os = "linux")]
+    async fn prepare_claude(
+        &self,
+        thread: &CodexThread,
+        message: String,
+        model: Option<String>,
+        audit: Option<String>,
+    ) -> Result<ClaudeTurn, JSONRPCErrorError> {
+        if thread.config_snapshot().await.ephemeral {
+            return Err(invalid_request(
+                "Claude conversation requires a persistent Codex thread",
+            ));
+        }
+        let root = self.config.codex_home.join("audex").to_path_buf();
+        let evidence = audit
+            .map(|run| {
+                let id = uuid::Uuid::parse_str(&run)?;
+                let directory = root.join("runs").join(id.to_string());
+                let discussion =
+                    crate::audex::rpc::audit_discussion(&root, &directory, model.clone())?;
+                Ok::<_, anyhow::Error>((directory, discussion))
+            })
+            .transpose()
+            .map_err(|e| invalid_request(format!("Retained audit: {e}")))?;
+        let model = match &evidence {
+            Some((_, discussion)) => discussion.selection().model.clone(),
+            None => conversation::selected_model(&root, model)
+                .map_err(|e| invalid_request(e.to_string()))?,
+        };
+        let attribution = evidence.as_ref().map_or_else(
+            || format!("Claude ({model})"),
+            |(_, discussion)| discussion.attribution(),
+        );
+        let session_turn = match &evidence {
+            Some((_, AuditDiscussion::Session { attempt, .. })) => Some(
+                SessionTurn::acquire(attempt)
+                    .map_err(|e| invalid_request(format!("Retained audit: {e:#}")))?,
+            ),
+            _ => None,
+        };
+        Ok(ClaudeTurn {
+            root,
+            message,
+            model,
+            attribution,
+            evidence,
+            session_turn,
+        })
+    }
+}
+
+/// Claude's part of one turn, resolved before the turn starts.
+#[cfg(target_os = "linux")]
+struct ClaudeTurn {
+    root: PathBuf,
+    message: String,
+    model: String,
+    attribution: String,
+    evidence: Option<(PathBuf, AuditDiscussion)>,
+    session_turn: Option<SessionTurn>,
+}
+
+/// This end of a turn's [`ExternalConversationExecution`].
+#[cfg(target_os = "linux")]
+struct CoreTurn {
+    started: oneshot::Receiver<()>,
+    response: oneshot::Sender<Result<String, String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl ClaudeTurn {
+    fn execution(
+        &self,
+        both_question: Option<String>,
+    ) -> (ExternalConversationExecution, CoreTurn) {
+        let (ready, started) = oneshot::channel();
+        let (response, result) = oneshot::channel();
+        let execution = ExternalConversationExecution {
+            attribution: self.attribution.clone(),
+            both_question,
+            ready,
+            response: result,
+        };
+        (execution, CoreTurn { started, response })
+    }
+
+    /// Disconnection does not replay or cancel a daemon-owned turn. Core's
+    /// response receiver is the lifetime authority, including explicit interrupt.
+    fn run(
+        self,
+        core: CoreTurn,
+        thread: Arc<CodexThread>,
+        thread_id: ThreadId,
+        turn_id: String,
+        history_reader: ThreadRequestProcessor,
+    ) {
+        let CoreTurn {
+            started,
+            mut response,
+        } = core;
+        tokio::spawn(async move {
+            let work = async {
+                started
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Claude turn stopped before submission"))?;
+                // Preserve M3's post-start hydration: new threads have no durable
+                // history until Core starts their first turn.
+                let mut turns = if thread.config_snapshot().await.history_mode
+                    == codex_protocol::protocol::ThreadHistoryMode::Paginated
+                {
+                    history_reader
+                        .paginated_thread_full_turns(thread_id)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{}", e.message))?
+                } else {
+                    let history = thread.load_history(true).await?;
+                    build_legacy_api_turns_from_rollout_items(&history.items)
+                };
+                turns.retain(|turn| turn.id != turn_id);
+                self.answer(turns, thread_id, turn_id).await
+            };
+            tokio::select! {
+                biased;
+                _ = response.closed() => {},
+                result = work => { let _ = response.send(result.map_err(|e| format!("Claude: {e}"))); }
+            }
+        });
+    }
+
+    async fn answer(
+        self,
+        turns: Vec<codex_app_server_protocol::Turn>,
+        thread_id: ThreadId,
+        turn_id: String,
+    ) -> anyhow::Result<String> {
+        let Self {
+            root,
+            message,
+            model,
+            evidence,
+            session_turn,
+            ..
+        } = self;
+        match evidence {
+            Some((
+                directory,
+                AuditDiscussion::Session {
+                    selection, session, ..
+                },
+            )) => {
+                let Some(mut delivery) = session_turn else {
+                    anyhow::bail!("Claude reviewer session was not reserved");
+                };
+                let thread = thread_id.to_string();
+                let (turns, scope) = unseen(turns, delivery.position(&thread));
+                let assignment = serde_json::json!({
+                    "discussion": visible_discussion(turns, &turn_id),
+                    "discussion_scope": scope,
+                    "operator_message": message,
+                });
+                let reply = crate::audex::rpc::claude_resume(
+                    &root,
+                    &directory,
+                    &selection,
+                    &session,
+                    assignment,
+                    delivery.first(),
+                )
+                .await?;
+                // The reply stands either way; a lost position only
+                // means the next turn may repeat some dialogue.
+                if let Err(error) = delivery.delivered(thread, turn_id) {
+                    tracing::warn!("Claude discussion position was not saved: {error:#}");
+                }
+                Ok(reply)
+            }
+            Some((directory, AuditDiscussion::Reports { selection, .. })) => {
+                let discussion = visible_discussion(turns, &turn_id);
+                crate::audex::rpc::claude_conversation(
+                    &root, &directory, &selection, discussion, &message,
+                )
+                .await
+            }
+            None => {
+                conversation::run(&root, &model, visible_discussion(turns, &turn_id), &message)
+                    .await
+            }
         }
     }
 }
@@ -229,11 +378,36 @@ fn visible_discussion(
                 ThreadItemPayload::AgentMessage { text, .. } => {
                     discussion.push(serde_json::json!({"speaker":speaker, "text":text}));
                 }
+                // Codex's own reply to a `/both` message is an agent message above.
+                ThreadItemPayload::FunctionCallOutput { name, output, .. } => {
+                    let Some(record) = BothRecord::from_output(&name, &output) else {
+                        continue;
+                    };
+                    if let Some(text) = record.claude.text() {
+                        let text = format!("**{}**\n\n{text}", record.claude_name);
+                        discussion.push(serde_json::json!({"speaker":"claude", "text":text}));
+                    }
+                    if let Some(text) = record.summary {
+                        discussion.push(serde_json::json!({
+                            "speaker":"codex, summarising both replies for the operator",
+                            "text":text,
+                        }));
+                    }
+                }
                 _ => {}
             }
         }
     }
     serde_json::Value::Array(discussion)
+}
+
+fn is_both(turn: &codex_app_server_protocol::Turn) -> bool {
+    turn.items.iter().any(|item| {
+        matches!(&item.payload, ThreadItemPayload::UserMessage { content, .. }
+        if content.iter().any(|input| {
+            matches!(input, V2UserInput::Text { text, .. } if text.starts_with(COMMAND_PREFIX))
+        }))
+    })
 }
 
 /// Drops the turns a resumed session has already received: those up to and
@@ -250,6 +424,11 @@ fn unseen(
         );
     };
     match turns.iter().position(|turn| turn.id == position) {
+        // Claude answered this turn without seeing Codex's reply to it.
+        Some(index) if is_both(&turns[index]) => (
+            turns.split_off(index),
+            "Only the visible discussion in this Codex conversation since your last reply in it. It starts with the operator message that you and Codex answered separately: that message and your own reply are repeated, and Codex's reply is new to you. You received the earlier discussion with previous messages.",
+        ),
         Some(index) => (
             turns.split_off(index + 1),
             "Only the visible discussion in this Codex conversation since your last reply in it. You received the earlier discussion with previous messages.",

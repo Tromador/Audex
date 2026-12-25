@@ -1,9 +1,10 @@
 //! Offline production RPC, native reviewer and official-client launcher boundaries.
 use app_test_support::{MockResponsesConfig, TestAppServer};
 use codex_app_server_protocol::{
-    AuditListPage, AuditReadResult, AuditRunResponse, ClientRequest, ThreadClaudeParams,
-    ThreadClaudeResponse, ThreadReadParams, ThreadReadResponse, ThreadResumeParams,
-    ThreadResumeResponse, ThreadStartParams,
+    AuditListPage, AuditReadResult, AuditRunResponse, ClientRequest, ThreadBothParams,
+    ThreadBothResponse, ThreadClaudeParams, ThreadClaudeResponse, ThreadReadParams,
+    ThreadReadResponse, ThreadResumeParams, ThreadResumeResponse, ThreadStartParams,
+    TurnStartParams, UserInput,
 };
 use core_test_support::responses;
 use serde_json::{Value, json};
@@ -232,6 +233,48 @@ async fn file_backed_two_reviewer_rpc_and_claude_audit_followup() -> anyhow::Res
         );
         assert!(content.get("retained_summary").is_none());
     }
+    // A joint turn addresses the same reviewer, whose next turn delivers Codex's reply to it.
+    mock.verify().await;
+    mock.reset().await;
+    let model = responses::mount_sse_once(
+        &mock,
+        responses::sse(vec![
+            responses::ev_assistant_message("joint", "Codex joint reply"),
+            responses::ev_completed("joint-done"),
+        ]),
+    )
+    .await;
+    let joint: ThreadBothResponse = client
+        .request(|id| ClientRequest::ThreadBoth {
+            request_id: id,
+            params: ThreadBothParams {
+                turn: TurnStartParams {
+                    thread_id: ordinary.thread.id.clone(),
+                    input: vec![UserInput::Text {
+                        text: format!("/both --audit {run_id} Do you both agree?"),
+                        text_elements: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+                claude_message: "Do you both agree?".into(),
+                claude_model: Some("claude-followup".into()),
+                claude_audit: Some(run_id.clone()),
+            },
+        })
+        .await?;
+    wait_completed(&mut client, &joint.turn.id).await?;
+    assert_eq!(model.requests().len(), 1);
+    followup(&mut client, &ordinary.thread.id, &run_id, "After both?").await?;
+    let calls: Vec<Value> = std::fs::read_to_string(root.join("client/calls.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(calls.len(), 6);
+    for (call, sees_codex) in calls[4..].iter().zip([false, true]) {
+        assert_eq!(argument(call, "--resume"), session);
+        let prompt = call["prompt"].as_str().unwrap();
+        assert_eq!(prompt.contains("Codex joint reply"), sees_codex, "{prompt}");
+    }
     for reviewer in ["1", "2"] {
         let report: codex_app_server_protocol::AuditReadResult = client
             .request(|id| ClientRequest::AuditRead {
@@ -292,17 +335,22 @@ async fn followup(
             },
         })
         .await?;
+    wait_completed(client, &turn.turn_id).await?;
+    Ok(turn)
+}
+
+async fn wait_completed(client: &mut TestAppServer, turn_id: &str) -> anyhow::Result<()> {
     tokio::time::timeout(
         Duration::from_secs(30),
         client.read_stream_until_matching_notification("Claude completion", |n| {
             n.method == "turn/completed"
                 && n.params
                     .as_ref()
-                    .is_some_and(|p| p["turn"]["id"] == turn.turn_id)
+                    .is_some_and(|p| p["turn"]["id"] == turn_id)
         }),
     )
     .await??;
-    Ok(turn)
+    Ok(())
 }
 
 fn argument(call: &Value, flag: &str) -> String {

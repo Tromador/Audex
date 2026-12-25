@@ -121,6 +121,7 @@ mod approval_events;
 mod async_question_reply;
 mod backend_banners;
 mod backend_id;
+mod both;
 mod bottom_pane;
 mod branch_summary;
 mod chatwidget;

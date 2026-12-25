@@ -181,6 +181,7 @@ impl ChatWidget {
                     | UserMessageSource::DirectEnter
                     | UserMessageSource::StartupPrompt
                     | UserMessageSource::InlinePlan
+                    | UserMessageSource::Both
             ) && (shell_escape_policy == ShellEscapePolicy::Disallow
                 || !user_message.text.starts_with('!'));
             // A prepared submission was accepted before any messages queued behind it.
@@ -219,6 +220,7 @@ impl ChatWidget {
                     | UserMessageSource::DirectEnter
                     | UserMessageSource::StartupPrompt
                     | UserMessageSource::InlinePlan
+                    | UserMessageSource::Both
             ) && (shell_escape_policy == ShellEscapePolicy::Disallow
                 || !user_message.text.starts_with('!'));
             tracing::warn!("cannot submit user message before session is configured; queueing");
@@ -247,6 +249,8 @@ impl ChatWidget {
             let mut message = user_message_for_restore(message, &history_record);
             if source == UserMessageSource::InlinePlan {
                 message.prepend_prefix("/plan ");
+            } else if source == UserMessageSource::Both {
+                // The text is the whole command, ready to send again.
             } else if crate::bottom_pane::prompt_args::parse_slash_name(&message.text)
                 .is_some_and(|(name, _, _)| !name.contains('/'))
             {
@@ -339,6 +343,9 @@ impl ChatWidget {
             }));
         }
 
+        let both = (source == UserMessageSource::Both)
+            .then(|| crate::both::request(&text))
+            .flatten();
         use crate::app_command::CloudSubmissionIntent;
         let (cloud_submission, source) = match source {
             UserMessageSource::DirectEnter => (
@@ -348,10 +355,12 @@ impl ChatWidget {
             UserMessageSource::StartupPrompt | UserMessageSource::InternalFollowUp(_) => {
                 (CloudSubmissionIntent::StartIfIdle, source)
             }
-            UserMessageSource::Prompt | UserMessageSource::InlinePlan => (
-                CloudSubmissionIntent::StartIfIdle,
-                UserMessageSource::Prompt,
-            ),
+            UserMessageSource::Prompt | UserMessageSource::InlinePlan | UserMessageSource::Both => {
+                (
+                    CloudSubmissionIntent::StartIfIdle,
+                    UserMessageSource::Prompt,
+                )
+            }
             UserMessageSource::QuestionAnswer => (
                 CloudSubmissionIntent::QuestionAnswer {
                     during_turn: !render_in_history,
@@ -502,8 +511,11 @@ impl ChatWidget {
         let error = if effective_mode.model().trim().is_empty() {
             Some("Thread model is unavailable. Wait for the thread to finish syncing or choose a model before sending input.".to_string())
         } else {
-            self.maybe_apply_ide_context(&mut items);
-            apply_task_references(&mut items, &mention_bindings, self.thread_id);
+            // Codex and Claude answer the same question, so neither gets extra context with it.
+            if both.is_none() {
+                self.maybe_apply_ide_context(&mut items);
+                apply_task_references(&mut items, &mention_bindings, self.thread_id);
+            }
             // App-server counts the expanded text, including links and context.
             (self.thread_params_mode != crate::ThreadParamsMode::Cloud
                 && items.iter().map(UserInput::text_char_count).sum::<usize>() > MAX_USER_INPUT_TEXT_CHARS)
@@ -604,6 +616,9 @@ impl ChatWidget {
             } = &mut op
         {
             *audit_comparison = audit;
+        }
+        if let AppCommand::UserTurn { both: route, .. } = &mut op {
+            *route = both;
         }
 
         // App-event submissions are handled serially, and turn/start can wait on remote work.

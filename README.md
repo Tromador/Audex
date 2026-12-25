@@ -66,7 +66,10 @@ Inspect and discuss an audit after it runs:
 /audit list
 /audit read RUN_ID
 /claude --audit RUN_ID Challenge the reasoning behind reviewer 1's second finding.
+/both Which of these findings should be fixed first?
 ~~~
+
+`/both` puts one question to Codex and Claude separately. Long answers are summarised; type `/both` on its own to open the originals.
 
 A new audit uses a freshly selected reviewer roster. Existing reviewer attempts can be retried, but another independent reviewer cannot currently be added to a run already created.
 

@@ -800,7 +800,8 @@ impl ChatWidget {
     ) {
         let from_replay = render_source.is_replay();
         let replay_kind = render_source.replay_kind();
-        if self.audit_review_item(&turn_id, &item) {
+        if self.audit_review_item(&turn_id, &item) || self.both_item(&turn_id, &item, render_source)
+        {
             return;
         }
         match item {

@@ -1052,6 +1052,13 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadClaudeResponse,
     },
+    #[experimental("thread/both")]
+    /// Put one operator message to Codex and Claude separately, in one turn.
+    ThreadBoth => "thread/both" {
+        params: v2::ThreadBothParams,
+        serialization: thread_id(params.turn.thread_id),
+        response: v2::ThreadBothResponse,
+    },
     /// Append raw Responses API items to the thread history without starting a user turn.
     ThreadInjectItems => "thread/inject_items" {
         params: v2::ThreadInjectItemsParams,

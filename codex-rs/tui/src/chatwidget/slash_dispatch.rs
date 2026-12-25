@@ -319,6 +319,12 @@ impl ChatWidget {
 
         match cmd {
             SlashCommand::Claude => self.add_info_message(crate::claude::USAGE.into(), None),
+            SlashCommand::Both => match self.thread_id() {
+                Some(thread_id) => self
+                    .app_event_tx
+                    .send(AppEvent::OpenBothOriginals { thread_id }),
+                None => self.add_info_message(crate::both::USAGE.into(), /*hint*/ None),
+            },
             SlashCommand::Audit => self.request_audit_command(String::new()),
             SlashCommand::Daybreak => {
                 if !self.config.features.enabled(Feature::CliDaybreak) {
@@ -819,6 +825,16 @@ impl ChatWidget {
             }
         }
 
+        if cmd == SlashCommand::Both
+            && !self.accepts_both(
+                &args,
+                !self.bottom_pane.composer_local_images().is_empty()
+                    || !self.bottom_pane.remote_image_urls().is_empty(),
+            )
+        {
+            return;
+        }
+
         if cmd == SlashCommand::Goal {
             self.dispatch_prepared_command_with_args(
                 cmd,
@@ -942,6 +958,32 @@ impl ChatWidget {
                 }
                 Err(error) => self.add_error_message(error),
             },
+            SlashCommand::Both => {
+                let mut user_message = self.prepared_inline_user_message(
+                    args,
+                    text_elements,
+                    local_images,
+                    remote_image_urls,
+                    mention_bindings,
+                    source,
+                );
+                let accepted = self.accepts_both(
+                    &user_message.text,
+                    !user_message.local_images.is_empty()
+                        || !user_message.remote_image_urls.is_empty(),
+                );
+                user_message.prepend_prefix(codex_protocol::audex_both::COMMAND_PREFIX);
+                if !accepted {
+                    self.restore_user_message_to_composer(user_message);
+                    return;
+                }
+                self.submit_user_message_with_history_and_shell_escape_policy(
+                    user_message,
+                    UserMessageHistoryRecord::UserMessageText,
+                    ShellEscapePolicy::Disallow,
+                    UserMessageSource::Both,
+                );
+            }
             SlashCommand::Audit => self.request_audit_command(trimmed.to_owned()),
             SlashCommand::Rc => self.add_error_message(
                 "Open /rc and choose Disable to turn off remote control.".into(),
@@ -1535,6 +1577,7 @@ impl ChatWidget {
             }
             SlashCommand::Feedback
             | SlashCommand::Claude
+            | SlashCommand::Both
             | SlashCommand::Audit
             | SlashCommand::Warnings
             | SlashCommand::Export

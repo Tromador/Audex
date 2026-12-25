@@ -120,6 +120,20 @@ For a Claude conversation:
 
 Without an explicit run, `/claude` uses the active audit where applicable. `--audit` selects retained audit context; `--no-audit` starts an ordinary conversation. Conversational follow-up is not an additional independent reviewer: it can see the preceding discussion. The `/claude` command has no effort override.
 
+To ask Codex and Claude the same question:
+
+~~~text
+/both [--model MODEL] [--audit RUN_ID | --no-audit] MESSAGE
+~~~
+
+Both start from the same conversation and work at the same time. Neither sees the other's answer until both have finished. The options apply to Claude, exactly as for `/claude`; Codex uses the model and permissions selected in the TUI. `/both` needs an idle conversation and does not accept images.
+
+- If the two answers total 300 words or fewer, both are shown in full.
+- If they are longer, Codex writes one short summary, which is shown instead. If the summary fails or is no shorter than the answers, both answers are shown.
+- If one reviewer fails or is interrupted, the other's answer is shown in full, with a note of what happened.
+
+Type `/both` on its own to list every original answer in the conversation, newest first, and open one. Later questions to either participant can draw on both originals, including details the summary left out.
+
 Audex can retry an existing reviewer, but **cannot add a new reviewer to an already created audit**. To change the reviewer roster, start another audit.
 
 ## External reference tools and remote files

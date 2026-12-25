@@ -70,6 +70,8 @@ pub(super) enum UserMessageSource {
     Prompt,
     /// The arguments of a /plan command. Rejection must restore the command as well.
     InlinePlan,
+    /// A complete /both command, sent to Codex and Claude together.
+    Both,
     DirectEnter,
     QuestionAnswer,
     /// Application follow-up that must not dismiss the operator's pending questions.

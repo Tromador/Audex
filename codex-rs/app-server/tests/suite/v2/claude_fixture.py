@@ -39,6 +39,8 @@ emit("system", subtype="init", model=served, tools=["Bash"] if mode == "tools" e
 if mode == "rate_limit":
     emit("rate_limit_event", rate_limit_info={"status":"allowed"})
 text = "Claude fixture answer: " + prompt["operator_message"]
+if (root / "reply").exists():
+    text = (root / "reply").read_text()
 emit("stream_event", event={"type":"message_start","message":{"id":"answer","model":served,"content":[]}})
 if mode in ["text_blocks", "text_mismatch"]:
     # Official client sequence retained in cycle-6-3/pinned-stream-probe.json:

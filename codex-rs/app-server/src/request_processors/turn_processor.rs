@@ -214,6 +214,7 @@ impl TurnRequestProcessor {
             params,
             app_server_client_name,
             app_server_client_version,
+            /*external*/ None,
         )
         .await
         .map(|response| Some(response.into()))
@@ -682,6 +683,7 @@ impl TurnRequestProcessor {
         params: TurnStartParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
+        external: Option<codex_protocol::protocol::ExternalConversationExecution>,
     ) -> Result<TurnStartResponse, JSONRPCErrorError> {
         let (thread_id, thread) =
             self.load_thread(&params.thread_id)
@@ -843,8 +845,9 @@ impl TurnRequestProcessor {
             )
             .await?;
 
+        let needs_idle = external.is_some();
         let submission = thread
-            .start_or_steer_turn(
+            .start_or_steer_turn_with(
                 TurnInputRequest::new(input)
                     .with_thread_settings(thread_settings)
                     .on_start(TurnStartOptions {
@@ -862,6 +865,7 @@ impl TurnRequestProcessor {
                     .with_responses_metadata(params.responsesapi_client_metadata)
                     .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
                     .with_trace(self.request_trace_context(&request_id).await),
+                external,
             )
             .await
             .map_err(|err| {
@@ -889,6 +893,10 @@ impl TurnRequestProcessor {
             TurnInputSubmission::NotSubmitted { reason } => {
                 let error = if reason == NotSubmittedReason::ServerDraining {
                     crate::error_code::server_draining_error()
+                } else if needs_idle {
+                    invalid_request(
+                        "/both requires an idle thread; finish or cancel the current turn first",
+                    )
                 } else {
                     internal_error(format!("failed to submit turn input: {reason:?}"))
                 };

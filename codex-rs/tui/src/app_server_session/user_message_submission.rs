@@ -196,6 +196,7 @@ impl AppServerSession {
         intent: CloudSubmissionIntent,
         active_turn: &mut Option<String>,
         additional_context: Option<HashMap<String, AdditionalContextEntry>>,
+        claude: Option<crate::both::ClaudeRoute>,
         preflight: impl FnOnce(&str) -> Result<Option<CyberAccessProgram>, String>,
         start_settings: impl FnOnce() -> TurnStartSettings,
     ) -> Result<(UserMessageAdmission, Option<CloudTurnSettings>), UserMessageSubmissionFailure>
@@ -217,6 +218,13 @@ impl AppServerSession {
             unreachable!("user-message submission requires a user turn")
         };
         let cloud = self.thread_params_mode() == ThreadParamsMode::Cloud;
+        // Steering the running turn would reach Codex alone.
+        if claude.is_some() && active_turn.is_some() {
+            return Err(UserMessageSubmissionFailure::Preflight(
+                "/both needs an idle conversation. Send it again when the current turn ends."
+                    .into(),
+            ));
+        }
         if (!cloud || intent == CloudSubmissionIntent::UseKnownTurn) && active_turn.is_some() {
             if *turn_trigger != "user" {
                 return Err(UserMessageSubmissionFailure::Unhandled(
@@ -358,6 +366,7 @@ impl AppServerSession {
             final_output_json_schema.clone(),
             program.map(Into::into),
             selection.as_ref(),
+            claude,
         )
         .await
         .map(|response| {

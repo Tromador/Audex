@@ -1110,6 +1110,7 @@ impl MessageProcessor {
             | ClientRequest::ThreadSample { .. }
             | ClientRequest::ThreadGuardianReview { .. }
             | ClientRequest::ThreadClaude { .. }
+            | ClientRequest::ThreadBoth { .. }
             | ClientRequest::TurnStart { .. }
             | ClientRequest::TurnSteer { .. }
             | ClientRequest::ReviewStart { .. }
@@ -1929,6 +1930,17 @@ impl MessageProcessor {
             ClientRequest::ThreadClaude { params, .. } => {
                 self.turn_processor
                     .thread_claude(&request_id, params, self.thread_processor.clone())
+                    .await
+            }
+            ClientRequest::ThreadBoth { params, .. } => {
+                self.turn_processor
+                    .thread_both(
+                        request_id.clone(),
+                        params,
+                        app_server_client_name.clone(),
+                        client_version.clone(),
+                        self.thread_processor.clone(),
+                    )
                     .await
             }
             ClientRequest::ThreadGuardianReview { params, .. } => {

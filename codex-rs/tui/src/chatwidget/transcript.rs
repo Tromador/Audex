@@ -101,6 +101,8 @@ pub(super) struct TranscriptState {
     pub(super) plan_item_active: bool,
     /// Turns that performed an Audex initial review; their raw text is not displayed.
     pub(super) audit_review_turns: std::collections::HashSet<String>,
+    /// `/both` turns, whose answers are presented together when both have settled.
+    pub(super) both_turns: std::collections::HashMap<String, super::both::BothTurn>,
 }
 
 impl TranscriptState {

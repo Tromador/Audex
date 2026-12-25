@@ -257,6 +257,7 @@ mod activity_groups;
 mod activity_presentation;
 #[path = "chatwidget/audit_service.rs"]
 mod audit;
+mod both;
 mod cloud_plugins;
 mod command_lifecycle;
 mod config_panel;

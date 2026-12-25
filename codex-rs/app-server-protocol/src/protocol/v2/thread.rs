@@ -16,6 +16,7 @@ use super::Turn;
 use super::TurnEnvironmentParams;
 use super::TurnError;
 use super::TurnItemsView;
+use super::TurnStartParams;
 use super::TurnStatus;
 use super::UserInput;
 use super::shared::v2_enum_from_core;
@@ -2610,4 +2611,27 @@ pub struct ThreadClaudeParams {
 pub struct ThreadClaudeResponse {
     pub turn_id: String,
     pub model: String,
+}
+
+/// Put one operator message to Codex and Claude separately, in one turn of an idle thread.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadBothParams {
+    /// Codex's turn, exactly as `turn/start` takes it. Its input starts with `/both `.
+    #[serde(flatten)]
+    pub turn: TurnStartParams,
+    /// The same message for Claude, without the command and its options.
+    pub claude_message: String,
+    /// Claude's model, as `thread/claude` takes it.
+    pub claude_model: Option<String>,
+    /// Claude's retained audit, as `thread/claude` takes it.
+    pub claude_audit: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadBothResponse {
+    pub turn: Turn,
 }

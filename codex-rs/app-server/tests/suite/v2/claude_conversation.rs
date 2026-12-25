@@ -8,6 +8,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
 
+#[path = "both_conversation.rs"]
+mod both;
+
 struct Fixture {
     home: TempDir,
     runtime: TempDir,

@@ -2569,6 +2569,7 @@ impl App {
             | AppEvent::KeymapCleared { .. }
             | AppEvent::YearRecap(..)
             | AppEvent::AuditReport { .. }
+            | AppEvent::OpenBothOriginals { .. }
             | AppEvent::AuditHistorySelected { .. } => {
                 return Ok(Dispatch::Legacy(Box::new(LegacyEvent {
                     event,

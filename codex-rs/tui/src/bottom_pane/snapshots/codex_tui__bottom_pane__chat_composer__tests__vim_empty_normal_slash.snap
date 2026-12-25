@@ -6,7 +6,7 @@ expression: terminal.backend()
 "                  isolated source audit                     "
 "  /claude         talk to Claude in this conversation;      "
 "                  optionally --model MODEL                  "
-"  /model          choose what model and reasoning effort to "
+"  /both           ask Codex and Claude one question; alone, "
 "                                                            "
 "› /                                                         "
 "                                                            "
