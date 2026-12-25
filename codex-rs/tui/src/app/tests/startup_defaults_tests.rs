@@ -35,6 +35,7 @@ pub(super) async fn run_startup_for_test(
         config.clone(),
         local_settings,
         Default::default(),
+        config.otel.log_user_prompt,
         config.cwd.to_path_buf(),
         backend_selection::BackendPreferenceContext::new(
             &config,
@@ -72,6 +73,16 @@ pub(super) async fn run_startup_for_test(
 }
 
 #[tokio::test]
+async fn cloud_login_completed_behind_a_modal_is_rechecked() {
+    use crate::app::backend_sessions::confirm_cloud_login;
+    use crate::reactive::Task;
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let mut pending = Some(Task::spawn(async move { done.send(()).is_ok() }));
+    wait.await.unwrap();
+    assert!(!confirm_cloud_login(&mut pending, || Task::spawn(async { false })).await);
+}
+
+#[tokio::test]
 async fn agents_overview_startup_restores_saved_grouping_and_lists_late_cloud_threads() -> Result<()>
 {
     let home = tempdir()?;
@@ -93,7 +104,12 @@ async fn agents_overview_startup_restores_saved_grouping_and_lists_late_cloud_th
     config.tui_agents_overview_grouping = codex_config::types::AgentsOverviewGrouping::Project;
     let (discover, pending) = tokio::sync::oneshot::channel();
     let mut backends = InitialBackendSessions::singleton(server);
-    backends.cloud_discovery = Some(Box::pin(async move { pending.await.ok() }));
+    let mut pending = Some(pending);
+    backends.discover_cloud = Some(Box::new(move || {
+        let pending = pending.take().unwrap();
+        Box::pin(async move { pending.await.ok() })
+    }));
+    backends.check_cloud_login = |_| crate::reactive::Task::spawn(async { true });
     let cloud_config = config.clone();
     let run = run_startup_for_test(
         &mut tui,
@@ -1433,7 +1449,11 @@ async fn startup_failure_shuts_down_every_initial_backend() -> Result<()> {
     let mut initial_backends = InitialBackendSessions::singleton(first);
     initial_backends.others.push(second);
     let (discover, pending) = tokio::sync::oneshot::channel();
-    initial_backends.cloud_discovery = Some(Box::pin(async move { pending.await.ok() }));
+    let mut pending = Some(pending);
+    initial_backends.discover_cloud = Some(Box::new(move || {
+        let pending = pending.take().unwrap();
+        Box::pin(async move { pending.await.ok() })
+    }));
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let (result, ()) = tokio::join!(
         run_startup_for_test(

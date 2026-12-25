@@ -93,6 +93,7 @@ async fn audit_completion_preserves_pending_question_answer_and_normal_queue_ord
                             title: "Which environment?".into(),
                             options: None,
                         }]),
+                        intelligent_ui: None,
                     },
                     None,
                     0,

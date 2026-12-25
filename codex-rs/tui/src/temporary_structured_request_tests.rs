@@ -36,6 +36,7 @@ fn agent_message_notification(turn_id: &str, text: &str) -> ServerNotification {
             memory_citation: None,
             delivery: None,
             questions: None,
+            intelligent_ui: None,
         },
         /*started_at_ms*/ None,
         /*completed_at_ms*/ 0,
@@ -146,9 +147,7 @@ async fn managed_workspace_default_respects_read_only_availability() -> color_ey
                     continue;
                 };
                 match *notification {
-                    ServerNotification::ConfigWarning(warning)
-                        if kind == TemporaryThreadKind::Recap =>
-                    {
+                    ServerNotification::ConfigWarning(warning) => {
                         assert!(
                             !warning.summary.contains("`approval_policy`"),
                             "{warning:?}"

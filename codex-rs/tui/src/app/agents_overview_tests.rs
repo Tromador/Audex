@@ -1621,6 +1621,73 @@ async fn finish_overview_refresh(
 }
 
 #[tokio::test]
+async fn overview_restores_unarchived_session_without_search() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    crate::app::test_support::enable_side_retention(&mut app)?;
+    let id = ThreadId::from_string(
+        &app_test_support::create_fake_rollout(
+            &app.config.codex_home,
+            "2025-01-05T12-00-00",
+            "2025-01-05T12:00:00Z",
+            "Saved task",
+            Some(&app.config.model_provider_id),
+            /*git_info*/ None,
+        )
+        .expect("materialize saved task"),
+    )?;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.open_agents_overview(&server);
+    finish_overview_refresh(&mut app, &server, &mut events).await;
+    assert_eq!(app.agents_overview.visible_thread_ids, [id]);
+
+    // Bypass the overview actions so only the server notifications update the open view.
+    let mut apply_lifecycle = async |app: &mut App, server: &mut AppServerSession| {
+        tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+            loop {
+                let event = server.next_event().await.expect("server notification");
+                if let AppServerEvent::ServerNotification(notification) = &event.event
+                    && matches!(
+                        notification.as_ref(),
+                        ServerNotification::ThreadArchived(_)
+                            | ServerNotification::ThreadUnarchived(_)
+                    )
+                {
+                    app.handle_backend_event(server, event).await;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("archive or unarchive notification");
+        finish_overview_refresh(app, server, &mut events).await;
+    };
+    server.thread_archive(id).await?;
+    apply_lifecycle(&mut app, &mut server).await;
+    assert!(app.agents_overview.visible_thread_ids.is_empty());
+
+    server.thread_unarchive(id).await?;
+    apply_lifecycle(&mut app, &mut server).await;
+    assert_eq!(app.agents_overview.visible_thread_ids, [id]);
+    let view = app.agents_overview.workspace.view.as_ref().unwrap();
+    let screen = command_center::screen(view, /*width*/ 36, /*height*/ 10)
+        .replace(&test_path_display("/"), "/");
+    insta::assert_snapshot!(screen, @r"
+    Command Center  by Project  ⌃g
+     All 1   Needs you 0           ›
+    ────────────────────────────────
+        Tasks
+    /  1
+    › ○ Saved task
+        Inactive
+
+
+    ? help · ↑/↓ move · enter open …
+    ");
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn delayed_activity_restores_a_hidden_startup_task_on_either_backend() -> Result<()> {
     let (mut app, mut events, _) = make_test_app_with_channels().await;
     let server = crate::start_embedded_app_server_for_picker(&app.config).await?;
@@ -2021,6 +2088,7 @@ async fn agents_overview_details_render_markdown() {
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0,
@@ -2192,6 +2260,7 @@ async fn agents_overview_reasoning_uses_existing_events_and_expires_with_attachm
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -5026,4 +5095,131 @@ async fn command_center_new_actions_use_selection_and_leave_metadata_text_alone(
             cwd: None
         })
     ));
+}
+
+// An independent screen, deliberately absent from the history implementation.
+fn open_bookmarks(app: &mut App, _server: &AppServerSession) {
+    struct Bookmarks;
+
+    impl Renderable for Bookmarks {
+        fn render(&self, _area: Rect, _buf: &mut ratatui::buffer::Buffer) {}
+
+        fn desired_height(&self, _width: u16) -> u16 {
+            1
+        }
+    }
+
+    impl BottomPaneView for Bookmarks {
+        fn main_screen(&self) -> Option<crate::app::MainScreen> {
+            Some(crate::app::MainScreen {
+                id: "bookmarks",
+                open: open_bookmarks,
+            })
+        }
+    }
+
+    app.chat_widget.show_bottom_pane_view(Box::new(Bookmarks));
+}
+
+#[tokio::test]
+async fn view_navigation_retraces_visits_and_branches_in_both_center_hosts() -> Result<()> {
+    use crate::app::backend_sessions::BackendSessions;
+
+    for docked in [false, true] {
+        let mut app = Box::pin(make_test_app()).await;
+        trust_fixture_folders(&mut app);
+        std::fs::write(
+            &app.local_settings.user_config_path,
+            format!("[features]\ntui_workspace = {docked}\n[tui]\nresume_cwd = \"session\"\n"),
+        )?;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        if docked {
+            app.config.features.enable(Feature::TuiWorkspace)?;
+            tui.set_owned_screen(/*owned*/ true)?;
+            app.local_settings.transcript_mode = tui.transcript_mode();
+        }
+        let create = |name| {
+            crate::tests::write_session_rollout(
+                app.config.codex_home.as_path(),
+                "2025-01-02T10-00-00",
+                "2025-01-02T10:00:00Z",
+                name,
+                &app.config.model_provider_id,
+                app.config.cwd.as_path(),
+            )
+        };
+        let first = create("First")?;
+        let second = create("Second")?;
+        let server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+        app.bind_test_backend(server.backend_id());
+        let mut backends = BackendSessions::new(server);
+        let slot = backends.registered_slot(app.selected_backend_id());
+        Box::pin(app.select_agents_overview_thread(&mut tui, backends.session_at_mut(slot), first))
+            .await?;
+        app.chat_widget.insert_str("draft");
+        app.record_main_view();
+        open_bookmarks(&mut app, backends.session_at(slot));
+        app.record_main_view();
+        app.chat_widget
+            .show_selection_view(crate::bottom_pane::SelectionViewParams {
+                view_id: Some("picker"),
+                ..Default::default()
+            });
+        app.record_main_view();
+        let h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT);
+        assert!(!app.request_view_navigation(&tui, h));
+        assert!(app.chat_widget.take_active_view("picker").is_some());
+        app.record_main_view();
+        app.open_agents_overview(backends.session_at(slot));
+        assert_eq!(app.workspace_center_owns_input(), docked);
+        app.record_main_view();
+        for help in [true, false] {
+            let event = TuiEvent::Key(KeyCode::Char('?').into());
+            Box::pin(app.handle_tui_event(&mut tui, backends.session_at_mut(slot), event)).await?;
+            assert!(app.agents_overview_has_focus());
+            assert_eq!(app.key_chord_contexts(&tui).allows_view_navigation(), !help);
+            app.record_main_view();
+        }
+        let arrows = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        let left = KeyEvent::new(KeyCode::Left, arrows);
+        let right = KeyEvent::new(KeyCode::Right, arrows);
+        let l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT);
+        for (key, expected, screen) in [
+            (None, second, None),
+            (Some(right), second, None),
+            (Some(left), second, Some(AGENTS_OVERVIEW_VIEW_ID)),
+            (Some(h), second, Some("bookmarks")),
+            (Some(left), first, None),
+            (Some(left), first, None),
+            (Some(l), first, Some("bookmarks")),
+            (Some(right), first, Some(AGENTS_OVERVIEW_VIEW_ID)),
+            (Some(right), second, None),
+            (Some(h), second, Some(AGENTS_OVERVIEW_VIEW_ID)),
+            (None, first, None),
+            (Some(l), first, None),
+        ] {
+            if let Some(key) = key {
+                let event = TuiEvent::Key(key);
+                Box::pin(app.handle_tui_event(&mut tui, backends.session_at_mut(slot), event))
+                    .await?;
+                let direction = app.navigation.pending.take().expect("navigation shortcut");
+                Box::pin(app.navigate_views(&mut tui, &mut backends, direction)).await?;
+            } else {
+                let event = AppEvent::SelectAgentsOverviewThread {
+                    thread_id: expected,
+                };
+                Box::pin(app.handle_event(&mut tui, backends.session_at_mut(slot), event)).await?;
+            }
+            app.record_main_view();
+            assert_eq!(app.main_screen().map(|view| view.id), screen);
+            if let Some(id) = screen {
+                assert!(app.chat_widget.active_view_is(id) || app.workspace_center_owns_input());
+            }
+            assert_eq!(app.current_displayed_thread_id(), Some(expected));
+            if expected == first {
+                assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+            }
+        }
+    }
+    Ok(())
 }

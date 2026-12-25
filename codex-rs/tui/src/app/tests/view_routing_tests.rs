@@ -53,6 +53,7 @@ pub(super) async fn park_root(
     let session = test_thread_session(key.thread_id, app.config.cwd.to_path_buf());
     app.enqueue_primary_thread_session(session, Vec::new())
         .await?;
+    app.record_main_view();
     // A running child can keep its idle parent subscribed before it has a channel.
     let child = ThreadId::new();
     app.agents_mut().upsert(
@@ -452,6 +453,11 @@ async fn parked_editors_apply_account_updates_only_to_compatible_providers() -> 
     };
     assert_eq!(account(compatible), (Some(PlanType::Plus), true, true));
     assert_eq!(account(external), (None, false, false));
+    for (key, provider) in [(external, "amazon-bedrock"), (compatible, "alias")] {
+        app.switch_resident_view(&mut tui, key, /*retain_previous*/ true);
+        assert_eq!(app.chat_widget.model_catalog().provider(), Some(provider));
+        assert_eq!(app.model_catalog.provider(), Some(provider));
+    }
     server.shutdown().await?;
     Ok(())
 }
@@ -913,8 +919,31 @@ async fn cloud_skill_lookup_survives_editor_replacement_and_stays_with_its_accou
     app.bind_backend_workspace(&cloud, cwd);
     assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("copy-edit"));
 
+    // Discovery can time out even though a pending Cloud read still has a valid login.
+    let login = std::sync::Arc::downgrade(&app.backend_registry.cloud_task_epoch);
     app.refresh_cloud_account_skills(&cloud);
+    app.finish_cloud_account_skills(owner, request(&app), Err("timed out".into()));
+    assert!(!visible(&app));
+    assert!(login.upgrade().is_some());
+
+    app.preload_cloud_account_skills(&cloud);
     let stale = request(&app);
+    let ready = ServerNotification::AccountUpdated(AccountUpdatedNotification {
+        reason: Some(codex_app_server_protocol::AccountUpdateReason::WorkspaceRoutingReady),
+        auth_mode: Some(codex_app_server_protocol::AuthMode::Chatgpt),
+        plan_type: None,
+    });
+    app.observe_parked_root_event(
+        local.backend_id(),
+        &AppServerEvent::ServerNotification(Box::new(ready.clone())),
+    )
+    .await;
+    assert!(login.upgrade().is_some());
+    app.handle_app_server_event(&cloud, AppServerEvent::ServerNotification(Box::new(ready)))
+        .await;
+    assert!(login.upgrade().is_some());
+    assert_eq!(request(&app), stale);
+
     let changed = ServerNotification::AccountUpdated(AccountUpdatedNotification {
         reason: None,
         auth_mode: None,
@@ -925,6 +954,7 @@ async fn cloud_skill_lookup_survives_editor_replacement_and_stays_with_its_accou
         AppServerEvent::ServerNotification(Box::new(changed)),
     )
     .await;
+    assert!(login.upgrade().is_none());
     app.handle_event(&mut tui, &mut cloud, loaded(stale, "stale"))
         .await?;
     assert!(!visible(&app));
@@ -1993,7 +2023,7 @@ async fn parked_image_links_use_the_originating_workspace() -> Result<()> {
         let image = history_cell::new_view_image_tool_call(
             "view".into(),
             LegacyAppPathString::from_path(&path),
-            /*owner*/ None,
+            Some(&crate::test_support::local_image_uri(&path)),
         );
         let view = app.thread_views.get(key).unwrap();
         let event = view

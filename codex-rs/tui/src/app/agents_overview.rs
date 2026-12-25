@@ -41,21 +41,25 @@ use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadStatus as Status;
 use codex_protocol::protocol::SubAgentSource;
+use futures::FutureExt;
 use std::collections::VecDeque;
 use tokio::sync::oneshot;
 
 pub(crate) const AGENTS_OVERVIEW_VIEW_ID: &str = "agents-overview";
+pub(super) const CLOUD_ARCHIVE_LOGIN_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 8);
 
 /// A successful archive can also detach a primary discovered by its ancestry check.
 type ArchiveOutcome = Result<Option<ThreadId>, String>;
 
 pub(super) struct PendingArchive {
+    pub(super) preflight_by: tokio::time::Instant,
     /// Protect a resumed chat with missing ancestry without assuming it was removed.
     pub(super) unchecked_primary: Option<ThreadId>,
     pub(super) targets: HashSet<ThreadId>,
     pub(super) restored: HashSet<ThreadId>,
     pub(super) input_hold: Option<(ThreadKey, Arc<()>)>,
-    pub(super) outcome: oneshot::Receiver<ArchiveOutcome>,
+    pub(super) resume: Option<SessionTarget>,
+    pub(super) outcome: futures::future::Shared<oneshot::Receiver<ArchiveOutcome>>,
 }
 
 impl PendingArchive {
@@ -113,7 +117,7 @@ pub(super) struct OverviewThreads {
 pub(super) enum BlankRelease {
     #[default]
     Queued,
-    Unsubscribing(futures::future::BoxFuture<'static, Result<()>>),
+    Unsubscribing(crate::app_server_session::BlankUnsubscribe),
     RetryAfter(Option<ThreadKey>),
     Released,
 }
@@ -140,7 +144,7 @@ impl OverviewThreads {
         std::future::poll_fn(|cx| {
             for (key, release) in &mut self.pending_blank_releases {
                 if let BlankRelease::Unsubscribing(request) = release
-                    && let Poll::Ready(result) = request.as_mut().poll(cx)
+                    && let Poll::Ready(result) = request.poll(cx)
                 {
                     *release = match result {
                         Ok(()) => {
@@ -189,11 +193,14 @@ impl OverviewThreads {
     ) -> (&mut PendingArchive, oneshot::Sender<ArchiveOutcome>) {
         let (sender, outcome) = oneshot::channel();
         let archive = PendingArchive {
+            // Composer archives go straight to the worker. Command Center also checks before voice teardown.
+            preflight_by: tokio::time::Instant::now(),
             unchecked_primary: None,
             targets,
             restored: HashSet::new(),
             input_hold: None,
-            outcome,
+            resume: None,
+            outcome: outcome.shared(),
         };
         let entry = self.pending_archives.entry(key).insert_entry(archive);
         (entry.into_mut(), sender)
@@ -393,6 +400,7 @@ impl App {
         let view = self.agents_overview_view(threads, selected_thread_id);
         self.agents_overview.visible_thread_ids = view.thread_ids();
         if dock {
+            self.chat_widget.dismiss_main_screen();
             self.agents_overview.workspace.replace_view(view);
             self.agents_overview.workspace.focus_center();
             self.chat_widget.request_redraw();
@@ -1232,17 +1240,13 @@ impl App {
             self.cancel_cloud_inventory_refresh(app_server).await;
             self.finish_selected_search(root_thread_id);
             // Keep the displayed read-only snapshot frozen; R explicitly retries attachment.
-            if !self.agents_overview.workspace.is_open()
-                && let Ok(mut state) = self.agents_overview.view_state.lock()
-            {
-                state.completion = Some(crate::bottom_pane::ViewCompletion::Accepted);
-            }
-            self.chat_widget.pre_draw_tick();
+            self.finish_main_screen();
             return Ok(AppRunControl::Continue);
         }
         if self.reject_pending_permission_root_switch() {
             return Ok(AppRunControl::Continue);
         }
+        self.cancel_cloud_selection();
         if !is_new_session && self.root_thread_id() != Some(root_thread_id) {
             let key = app_server.backend_id().thread(root_thread_id);
             if let Some(control) = self
@@ -1666,16 +1670,22 @@ impl App {
     ) {
         let preserve_in_flight_turn = !self.chat_widget.is_read_only_view()
             && self.active_turn_id_for_thread(thread_id).await.is_some();
-        self.reconcile_saved_session_input(thread_id, &mut input)
+        let confirmed = self
+            .reconcile_saved_session_input(thread_id, &mut input)
             .await;
-        // Missing receipts must not turn a previously submitted steer into unsent input.
-        input.reconnect_pending |= !preserve_in_flight_turn && !input.pending_steers.is_empty();
-        self.chat_widget.restore_thread_input_state(
-            Some(input),
-            ThreadInputStateRestoreMode {
-                preserve_in_flight_turn,
-            },
-        );
+        if input.reconnect_pending {
+            self.chat_widget
+                .restore_reconnected_input(Some(input), &confirmed);
+        } else {
+            // Missing receipts must not turn a previously submitted steer into unsent input.
+            input.reconnect_pending |= !preserve_in_flight_turn && !input.pending_steers.is_empty();
+            self.chat_widget.restore_thread_input_state(
+                Some(input),
+                ThreadInputStateRestoreMode {
+                    preserve_in_flight_turn,
+                },
+            );
+        }
         if let Some(settings) = pending_settings {
             self.chat_widget.on_thread_settings_updated(settings);
         }
@@ -1809,9 +1819,13 @@ impl App {
         if let Some(draft) = startup_draft.as_deref_mut() {
             draft.apply_settings(&local_settings, config.cwd.as_path());
         }
+        if let Err(error) = self.ensure_provider_save_complete(app_server) {
+            self.add_agents_overview_error(error.to_string());
+            return None;
+        }
         let mut projectless = crate::projectless::AppliedDefaults::default();
         let defaults = match StartupDraftPump::run_with_optional_draft(
-            startup_draft,
+            startup_draft.as_deref_mut(),
             tui,
             crate::config_update::read_effective_config_if_supported(
                 app_server.request_handle(),
@@ -1838,8 +1852,19 @@ impl App {
                 return None;
             }
         };
-        let mut choices =
-            self.new_session_execution(&mut config, app_server, &local_settings, defaults.as_ref());
+        let mut choices = match StartupDraftPump::run_with_optional_draft(
+            startup_draft,
+            tui,
+            self.new_session_execution(&mut config, app_server, &local_settings, defaults.as_ref()),
+        )
+        .await
+        {
+            Ok(choices) => choices,
+            Err(error) => {
+                self.add_agents_overview_error(error.to_string());
+                return None;
+            }
+        };
         super::new_session::apply_new_session_permissions(
             &mut choices,
             projectless,

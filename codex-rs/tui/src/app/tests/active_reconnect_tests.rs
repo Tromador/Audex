@@ -207,7 +207,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             .await?,
         ));
         let mut overrides = None;
-        transport.configure_mcp(&mut overrides);
+        transport.configure_mcp(&mut overrides, Some(id));
         let mcp = overrides.unwrap().remove("mcp_servers.codex_tui").unwrap();
         let client = codex_http_client::HttpClientBuilder::new().build_direct()?;
         let call_mcp = || {
@@ -352,8 +352,8 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                 &session,
                 id,
                 codex_app_server_client::AppServerPath::from_app_server("plan.md"),
-                codex_utils_path_uri::PathUri::parse("file:///workspace/plan.md")?,
-                /*location*/ None,
+                codex_utils_path_uri::PathUri::parse("file:///workspace/plan.md")?.into(),
+                crate::markdown_render::PreviewTarget::Unknown,
                 crate::app::sidebar_document::DocumentOrigin::Model,
             )
             .expect("pending model preview");
@@ -604,6 +604,8 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
         .set_permission_profile(PermissionProfile::Disabled)?;
     app.runtime_permission_profile_override =
         Some(RuntimePermissionProfileOverride::from_config(&app.config));
+    let mut session = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.bind_test_backend(session.backend_id());
     app.bind_task_root(primary);
     app.bind_thread_view(Some(displayed));
     for id in [primary, displayed] {
@@ -674,7 +676,6 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
         })
         .await
     });
-    let mut session = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.begin_reconnect();
     // The displayed thread is editing /config when the connection returns.
@@ -834,6 +835,7 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
             /*remote_cwd*/ None,
             crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
             ReconnectPresentation::Conversation,
+            Default::default(),
         )
     };
     assert!(reconnect_thread(None).await.is_err());
@@ -1029,9 +1031,11 @@ async fn reconnect_allows_slow_hydration_but_bounds_a_stalled_server() -> Result
             )
             .await
         });
+        let mut session = crate::start_embedded_app_server_for_picker(&app.config).await?;
+        app.bind_test_backend(session.backend_id());
         let start = tokio::time::Instant::now();
         let result = reconnect(
-            crate::backend_id::BackendId::new(),
+            session.backend_id(),
             AppServerTarget::Remote {
                 endpoint: endpoint.clone(),
             },
@@ -1043,6 +1047,7 @@ async fn reconnect_allows_slow_hydration_but_bounds_a_stalled_server() -> Result
             /*remote_cwd*/ None,
             crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
             ReconnectPresentation::Conversation,
+            Default::default(),
         )
         .await;
         let elapsed = start.elapsed().as_secs();
@@ -1059,7 +1064,6 @@ async fn reconnect_allows_slow_hydration_but_bounds_a_stalled_server() -> Result
             app.chat_widget
                 .restore_user_message_to_composer("unavailable draft".into());
             app.begin_reconnect();
-            let mut session = crate::start_embedded_app_server_for_picker(&app.config).await?;
             let mut tui = crate::tui::test_support::make_test_tui()?;
             app.finish_reconnect(
                 &mut tui,

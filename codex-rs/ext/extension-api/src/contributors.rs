@@ -276,10 +276,10 @@ pub trait TurnLifecycleContributor: Send + Sync {
         Box::pin(async { false })
     }
 
-    /// Publishes cloud catalogs after explicit invalidation, without requiring a turn.
+    /// Publishes cloud catalogs during initial discovery or an explicit refresh.
     /// Report whether MCP needs updating so Core can start clients while other
     /// providers are still running.
-    /// Core invalidates resource keys before calling. MCP-backed catalogs record
+    /// Only explicit refreshes invalidate resource keys. MCP-backed catalogs record
     /// the new key only on acceptance, keeping failed or cancelled refreshes stale.
     /// Called under the same per-thread catalog lock as step preparation.
     fn refresh_cloud_catalog<'a>(
@@ -424,6 +424,10 @@ pub struct AccessedSelectedCapabilityRoot<'a> {
     pub root: &'a SelectedCapabilityRoot,
     pub fs: &'a dyn codex_file_system::EnvironmentAccess,
 }
+
+/// Name the model can use for host artifacts, only when the host is selected and ready.
+#[derive(Debug)]
+pub struct LocalEnvironmentName(pub String);
 
 /// Runtime inputs shared by preparation, tool construction, and later context consumers.
 #[derive(Clone, Copy)]

@@ -29,6 +29,7 @@ async fn windows_text_preview_uses_the_workspace_and_existing_reader() -> Result
         .await?
         .session
         .thread_id;
+    server.disable_local_desktop = true;
     let fs = server.file_system();
     let (_tab, changes) = tokio::sync::watch::channel(());
     let preview = WindowsPreview::new(changes);
@@ -58,11 +59,12 @@ async fn windows_text_preview_uses_the_workspace_and_existing_reader() -> Result
             DocumentSource::File {
                 thread,
                 original_path: original,
+                cloud_root: None,
             },
             uri.clone(),
             server.backend_id(),
-            link.location,
-            State::Loading(Instant::now()),
+            PreviewTarget::File(link.location),
+            State::Loading(Instant::now(), /*position*/ None),
             DocumentAccess::User,
         );
         doc.loaded(decode_document(bytes, &uri, link.location).await);
@@ -87,21 +89,33 @@ async fn windows_text_preview_uses_the_workspace_and_existing_reader() -> Result
     let original = AppServerPath::from_app_server(name);
     let uri = fs.resolve_thread_file(thread, &original).await?;
     let file = LocalFile::inspect(&uri).await.expect("local text");
-    let bytes = preview
-        .read(&server, thread, &original, &uri, Some(file))
-        .await?;
     let mut doc = Document::new(
         DocumentSource::File {
             thread,
             original_path: original.clone(),
+            cloud_root: None,
         },
         uri.clone(),
         server.backend_id(),
-        /*location*/ None,
-        State::Loading(Instant::now()),
+        crate::markdown_render::PreviewTarget::Unknown,
+        State::Loading(Instant::now(), /*position*/ None),
         DocumentAccess::User,
     );
-    doc.loaded(decode_document(bytes, &uri, /*location*/ None).await);
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    doc.subscribe(
+        uuid::Uuid::new_v4(),
+        thread,
+        &server,
+        AppEventSender::new(tx),
+    );
+    let Some(AppEvent::SidebarDocumentLoaded {
+        local_file, result, ..
+    }) = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv()).await?
+    else {
+        panic!("expected a file preview");
+    };
+    assert_eq!(local_file, None);
+    doc.loaded(result);
     let State::Ready { cells, .. } = &doc.state else {
         panic!("expected text preview");
     };
@@ -110,6 +124,7 @@ async fn windows_text_preview_uses_the_workspace_and_existing_reader() -> Result
     First line
     Second line
     ");
+    drop(doc);
 
     std::fs::write(&path, "Edited")?;
     let edited = LocalFile::inspect(&uri).await;
@@ -213,8 +228,8 @@ async fn windows_tabs_preserve_the_spelling_of_each_file() -> Result<()> {
             &server,
             thread,
             AppServerPath::from_app_server(name),
-            path,
-            /*location*/ None,
+            path.into(),
+            crate::markdown_render::PreviewTarget::Unknown,
             DocumentOrigin::User { focus: true },
         )
         .expect("file tab")

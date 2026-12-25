@@ -296,17 +296,10 @@ async fn standalone_image_generation_returns_saved_path_hint_to_model(
             })
         );
     }
-    let output_hint = output["output"][1]["text"]
-        .as_str()
-        .context("image output should include model-visible path hint")?;
-    assert!(
-        output_hint.contains(&saved_path.display().to_string()),
-        "output hint should identify the path the extension saved"
-    );
-    assert!(
-        output_hint.contains("already displayed to the user"),
-        "output hint should tell the model not to repeat the generated image: {output_hint}"
-    );
+    let items = output["output"]
+        .as_array()
+        .context("expected image output")?;
+    assert_save_hint(&items[1..], Some(saved_path.as_path()));
     assert!(
         !requests[1]
             .message_input_texts("developer")
@@ -368,7 +361,7 @@ async fn transparent_image_preserves_output_metadata_and_persisted_history(
             arguments["referenced_image_paths"] = json!([path]);
             mount_image_edit_response(&server).await;
             vec![ImageGenerationInputImage {
-                path_uri: None,
+                path_uri: Some(super::local_file(&path)),
                 path: path.into(),
                 sha256: format!("{:x}", Sha256::digest(TINY_PNG_BYTES)),
             }]
@@ -528,7 +521,7 @@ async fn workspace_image_can_be_edited_at_the_reported_path(sandbox: SandboxMode
     assert_eq!(
         edit.input_images,
         vec![ImageGenerationInputImage {
-            path_uri: None,
+            path_uri: Some(*original.saved_path_uri.context("missing saved image URI")?),
             path: path.into(),
             sha256: format!("{:x}", Sha256::digest(TINY_PNG_BYTES)),
         }]
@@ -1084,7 +1077,7 @@ async fn standalone_image_edit_uses_attached_model_visible_image(
     assert_eq!(
         completed_image.input_images,
         vec![ImageGenerationInputImage {
-            path_uri: None,
+            path_uri: expected_input_path.as_deref().map(super::local_file),
             path: expected_input_path.expect("input path").into(),
             sha256: format!("{:x}", Sha256::digest(TINY_PNG_BYTES)),
         }]
@@ -1167,14 +1160,38 @@ async fn standalone_image_generation_is_exposed_in_code_mode_only() -> Result<()
         .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
-    start_image_generation_turn(&mut mcp, ThreadStartParams::default()).await?;
+    start_image_generation_turn(
+        &mut mcp,
+        ThreadStartParams {
+            config: Some(
+                [
+                    ("features.defer_image_generation".into(), json!(false)),
+                    (
+                        "features.image_generation_prompt_guidance".into(),
+                        json!(true),
+                    ),
+                    (
+                        "features.image_generation_minimal_rewrite".into(),
+                        json!(true),
+                    ),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await?;
     timeout(
         DEFAULT_READ_TIMEOUT,
         mcp.read_stream_until_notification_message("turn/completed"),
     )
     .await??;
 
-    assert!(response_mock.single_request().body_contains_text(
+    let request = response_mock.single_request();
+    assert!(!request.body_contains_text("Preserve the user's request in their own words"));
+    assert!(!request.body_contains_text("Describe the intended effect"));
+    assert!(!request.body_contains_text("Use placeholders where missing information would help"));
+    assert!(request.body_contains_text(
         r#"declare const tools: { image_gen__imagegen(args: {
   num_last_images_to_include?: number | null;
   prompt: string;
@@ -1262,12 +1279,10 @@ generatedImage(result);
             "detail": "high",
         })
     );
-    assert!(
-        output["output"][2]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("Generated images are saved"))
-    );
-    assert_eq!(output["output"].as_array().map(Vec::len), Some(3));
+    let items = output["output"]
+        .as_array()
+        .context("expected image output")?;
+    assert_save_hint(&items[2..], /*saved_path*/ None);
     let image_request = server
         .received_requests()
         .await
@@ -1296,8 +1311,15 @@ generatedImage(result);
 }
 
 #[cfg(not(windows))]
+#[test_case(false, false; "control")]
+#[test_case(false, true; "minimal_rewrite_requires_guidance")]
+#[test_case(true, false; "contextual")]
+#[test_case(true, true; "minimal_rewrite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_gif_edit_from_code_mode_preserves_animation_and_api_defaults() -> Result<()> {
+async fn deferred_gif_edit_from_code_mode_preserves_animation_and_api_defaults(
+    prompt_guidance: bool,
+    minimal_rewrite: bool,
+) -> Result<()> {
     let call_id = "code-mode-gif-edit";
     let server = responses::start_mock_server().await;
     Mock::given(method("POST"))
@@ -1364,6 +1386,14 @@ text(imagegen.description);
                 [
                     ("features.image_generation_animation".into(), json!(true)),
                     ("features.defer_image_generation".into(), json!(true)),
+                    (
+                        "features.image_generation_prompt_guidance".into(),
+                        json!(prompt_guidance),
+                    ),
+                    (
+                        "features.image_generation_minimal_rewrite".into(),
+                        json!(minimal_rewrite),
+                    ),
                 ]
                 .into(),
             ),
@@ -1397,10 +1427,12 @@ text(imagegen.description);
         .saved_path
         .as_ref()
         .and_then(codex_utils_path_uri::LegacyAppPathString::to_inferred_abs_path)
-        .context("GIF should be saved")?;
+        .context("GIF should be saved locally")?;
     assert_eq!(
         image,
         ImageGenerationItem {
+            saved_path_display: None,
+            saved_path_uri: Some(Box::new(super::local_file(&saved_path))),
             id: image.id.clone(),
             status: "completed".to_string(),
             revised_prompt: Some("animate the attached image".to_string()),
@@ -1409,8 +1441,6 @@ text(imagegen.description);
             },
             transparent_background: Some(false),
             failure: None,
-            saved_path_display: None,
-            saved_path_uri: None,
             saved_path: Some(saved_path.clone().into()),
             input_images: Vec::new(),
             imagegen_request_id: None,
@@ -1451,6 +1481,23 @@ text(imagegen.description);
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 2);
     assert!(!requests[0].body_contains_text("image_gen__imagegen(args:"));
+    for (guidance, expected) in [
+        (
+            "Preserve the user's request in their own words",
+            prompt_guidance && !minimal_rewrite,
+        ),
+        (
+            "Describe the intended effect and leave the visual solution open",
+            prompt_guidance && minimal_rewrite,
+        ),
+        (
+            "Use placeholders where missing information would help complete the layout",
+            prompt_guidance,
+        ),
+    ] {
+        assert!(!requests[0].body_contains_text(guidance));
+        assert_eq!(requests[1].body_contains_text(guidance), expected);
+    }
     assert!(requests[1].body_contains_text("gif?:"));
     let output = requests[1].custom_tool_call_output(call_id);
     assert_eq!(
@@ -1467,13 +1514,26 @@ text(imagegen.description);
             .as_str()
             .is_some_and(|url| url.starts_with("data:image/png;base64,"))
     );
-    assert!(
-        output["output"][3]["text"]
-            .as_str()
-            .is_some_and(|hint| hint.contains(&saved_path.display().to_string()))
-    );
-    assert_eq!(output["output"].as_array().map(Vec::len), Some(5));
+    let items = output["output"]
+        .as_array()
+        .context("expected image output")?;
+    // The script prints the tool description after the image.
+    assert_save_hint(&items[3..items.len() - 1], Some(saved_path.as_path()));
     Ok(())
+}
+
+fn assert_save_hint(items: &[serde_json::Value], saved_path: Option<&Path>) {
+    let [item] = items else {
+        panic!("expected one save hint, got {items:?}");
+    };
+    let hint = item["text"].as_str().expect("expected a text hint");
+    assert!(hint.contains("already displayed to the user"));
+    // A remote executor cannot access files saved on the app server.
+    let can_access = !is_remote_test_environment();
+    assert_eq!(hint.contains("Generated images are saved"), can_access);
+    if let Some(path) = saved_path {
+        assert_eq!(hint.contains(&path.display().to_string()), can_access);
+    }
 }
 
 fn imagegen_arguments(prompt: &str, transparent_background: Option<bool>) -> serde_json::Value {

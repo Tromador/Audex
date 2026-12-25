@@ -205,6 +205,7 @@ async fn every_page_split_folds_reasoning_before_answer_and_completion_boundarie
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 });
             }
             let current = turn(items);
@@ -261,6 +262,7 @@ async fn failed_exploration_retains_following_reasoning_at_every_page_split() {
         call("first", ActivityKind::Exploration, "completed"),
         failed,
         reasoning("after-failure"),
+        call("declined", ActivityKind::Exploration, "declined"),
     ]);
     let expected = project(&app, &current.items);
     assert_eq!(expected.len(), 1);

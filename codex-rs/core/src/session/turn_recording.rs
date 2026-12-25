@@ -1,7 +1,8 @@
 //! Records prompts and queued input in delivery order after their submit hooks run.
 //! A failed write must not discard unrelated input from a drained batch.
 
-use crate::context::world_state::AdditionalContextState;
+use crate::context::world_state::DeferredWorldState;
+use crate::context::world_state::WorldState;
 use crate::hook_runtime::inspect_pending_input;
 use crate::hook_runtime::record_additional_contexts;
 use crate::session::InputOrigin;
@@ -11,7 +12,6 @@ use crate::session::TurnInput;
 use crate::session::TurnInputQueue;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use codex_features::Feature;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::items::FunctionCallOutputItem;
@@ -28,7 +28,6 @@ use codex_user_input::ResolvedUserInput;
 use std::borrow::Cow;
 use std::sync::Arc;
 use tracing::instrument;
-use uuid::Uuid;
 
 #[derive(Debug)]
 pub(crate) struct RecordedInputs {
@@ -126,10 +125,15 @@ pub(crate) async fn run_hooks_and_record_input_entries(
         && let Some(pending) = turn_context.extension_data.get::<PendingToolContext>()
         && can_record_input(sess)
     {
-        let sections = std::mem::take(&mut *pending.lock().await);
-        for section in sections {
-            let mut input = crate::context::world_state::WorldState::default();
-            input.add_section(section);
+        let contexts = std::mem::take(&mut *pending.lock().await);
+        for context in contexts {
+            let input = WorldState::input_state(
+                turn_context,
+                model_info,
+                &context,
+                &sess.context_ids,
+                /*extend*/ true,
+            );
             sess.record_input_world_state(turn_context, model_info, input)
                 .await;
         }
@@ -154,7 +158,7 @@ pub(crate) async fn run_hooks_and_record_input_entries(
             && entry.kind == AdditionalContextKind::Untrusted
         {
             let item = TurnItem::FunctionCallOutput(FunctionCallOutputItem {
-                id: Uuid::now_v7().to_string(),
+                id: sess.context_ids.next_turn_item_id().to_string(),
                 name: source.to_owned(),
                 namespace: Some("agent".to_owned()),
                 output: FunctionCallOutputBody::Text(entry.value.clone()),
@@ -186,7 +190,8 @@ pub(crate) async fn run_hooks_and_record_input_entries(
         pending_input,
         initial_context.as_deref(),
     ) {
-        let (input_item, additional_context) = input_item?;
+        let (input_item, additional_context, is_followup) = input_item?;
+        let _ = is_followup;
         let hook_outcome =
             inspect_pending_input(sess, turn_context, &input_item, interrupted).await;
         let realtime_handoff_id = match input_item.as_ref() {
@@ -203,7 +208,12 @@ pub(crate) async fn run_hooks_and_record_input_entries(
             if let Some(context) = additional_context {
                 record_delivered_additional_context(sess, turn_context, model_info, context).await;
             } else if !interrupted {
-                sess.record_submission_context(turn_context, model_info, /*section*/ None)
+                // Refresh the index even without a new client map.
+                let input = turn_context
+                    .extension_data
+                    .get::<DeferredWorldState>()
+                    .map(|state| state.index_state(turn_context, &sess.context_ids));
+                sess.record_submission_context(turn_context, model_info, input)
                     .await;
             }
             if batch_hosted_mail
@@ -242,8 +252,12 @@ pub(crate) async fn run_hooks_and_record_input_entries(
             )
             .await
             {
-                Ok(sequence) if is_deferred_mail => deferred_mail_sequence = sequence,
-                Ok(_) => accepted_user_input |= is_user_input,
+                Ok(sequence) => {
+                    if is_deferred_mail {
+                        deferred_mail_sequence = sequence;
+                    }
+                    accepted_user_input |= is_user_input;
+                }
                 Err(error) => {
                     // The batch has left the queue. Persist its unrelated siblings before failing.
                     input_error.get_or_insert(error);
@@ -346,17 +360,18 @@ pub(crate) async fn record_delivered_additional_context(
     model_info: &ModelInfo,
     context: &SubmittedAdditionalContext,
 ) {
-    let section = AdditionalContextState::new(
-        &context.0,
-        sess.enabled(Feature::UntrustedAsToolOutput),
-        &turn_context.session_telemetry,
+    let input = WorldState::input_state(
+        turn_context,
+        model_info,
+        context,
         &sess.context_ids,
+        /*extend*/ false,
     );
-    sess.record_submission_context(turn_context, model_info, Some(section))
+    sess.record_submission_context(turn_context, model_info, Some(input))
         .await;
 }
 
-pub(super) type PendingToolContext = tokio::sync::Mutex<Vec<AdditionalContextState>>;
+pub(super) type PendingToolContext = tokio::sync::Mutex<Vec<SubmittedAdditionalContext>>;
 
 /// Yields usable input with its context in order, then reports unsupported audio after valid siblings can be recorded.
 fn recordable_inputs<'a>(
@@ -365,20 +380,28 @@ fn recordable_inputs<'a>(
     initial_input: &'a [TurnInput],
     pending_input: &'a [InputQueueEntry],
     initial_context: Option<&'a SubmittedAdditionalContext>,
-) -> impl Iterator<Item = CodexResult<(Cow<'a, TurnInput>, Option<&'a SubmittedAdditionalContext>)>>
-{
+) -> impl Iterator<
+    Item = CodexResult<(
+        Cow<'a, TurnInput>,
+        Option<&'a SubmittedAdditionalContext>,
+        bool,
+    )>,
+> {
     let input = initial_input
         .iter()
         .enumerate()
-        .map(move |(index, item)| (item, initial_context.filter(|_| index == 0)))
-        .chain(pending_input.iter().map(InputQueueEntry::input_and_context));
+        .map(move |(index, item)| (item, initial_context.filter(|_| index == 0), false))
+        .chain(pending_input.iter().map(|entry| {
+            let (item, context) = entry.input_and_context();
+            (item, context, !entry.is_initial_submission)
+        }));
     let rejected_audio = !model_info.input_modalities.contains(&InputModality::Audio)
         && input
             .clone()
-            .any(|(item, _)| turn_input_has_uploaded_audio_file(item));
+            .any(|(item, ..)| turn_input_has_uploaded_audio_file(item));
     let can_record = can_record_input(sess);
     input
-        .filter_map(move |(item, context)| {
+        .filter_map(move |(item, context, is_followup)| {
             if !can_record {
                 return None;
             }
@@ -392,7 +415,7 @@ fn recordable_inputs<'a>(
                     return None;
                 }
             }
-            Some(Ok((item, context)))
+            Some(Ok((item, context, is_followup)))
         })
         .chain(rejected_audio.then(|| Err(unsupported_uploaded_audio_error())))
 }

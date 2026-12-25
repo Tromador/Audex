@@ -18,6 +18,7 @@ use crate::shell_snapshot::ShellSnapshot;
 use crate::shell_snapshot::ShellSnapshotFile;
 use crate::shell_snapshot::ShellSnapshotSandbox;
 use crate::skills::HostSkillDiscovery;
+use crate::state::RunningTurn;
 use crate::tools::sandboxing::configured_windows_sandbox_selection;
 use crate::tools::sandboxing::executor_windows_sandbox_selection;
 use crate::turn_metadata::TurnGitEnrichment;
@@ -80,6 +81,7 @@ pub(crate) struct ShellSnapshotCacheKey {
 
 #[derive(Clone)]
 pub(crate) struct TurnEnvironment {
+    pub(crate) inherited_offline: bool,
     pub(crate) selection: TurnEnvironmentSelection,
     pub(crate) config_origin: EnvironmentConfigOrigin,
     pub(crate) attachment: Arc<EnvironmentAttachment>,
@@ -119,6 +121,7 @@ impl TurnEnvironment {
     ) -> Self {
         debug_assert!(matches!(selection.config, EnvironmentConfigState::Ready(_)));
         Self {
+            inherited_offline: false,
             selection,
             config_origin,
             attachment,
@@ -404,8 +407,10 @@ pub struct TurnContext {
     /// Thread-owned plugin selection captured when this turn was admitted.
     pub(crate) disabled_plugin_ids: Vec<String>,
     pub(super) active_host_plugin_identities: Option<Vec<PluginIdentity>>,
-    /// Settings for the next step; environments are owned by `ThreadEnvironments`.
-    pub(super) next_step_settings: ArcSwap<ResolvedStepSettings>,
+    /// Settings for the next step. Environments are owned by `ThreadEnvironments`.
+    /// Exposing the `ArcSwap` would let any caller with `&TurnContext` write without
+    /// the active-turn lock. Use `publish_next_step_settings` with `&mut RunningTurn`.
+    next_step_settings: ArcSwap<ResolvedStepSettings>,
     /// Turn-wide telemetry; model-attributed step work should use `StepContext::session_telemetry`.
     pub(crate) session_telemetry: SessionTelemetry,
     pub(crate) provider: SharedModelProvider,
@@ -463,6 +468,17 @@ enum TurnContextBuildMode {
     /// Captures recording settings without updating shared model/multi-agent metadata
     /// or discovering skills. Must not initialize context or capture an execution step.
     InjectItems,
+}
+
+/// Publish under the active-turn lock without changing settings already captured by a step.
+pub(super) fn publish_next_step_settings(
+    running: &mut RunningTurn,
+    settings: ResolvedStepSettings,
+) {
+    running
+        .turn_context
+        .next_step_settings
+        .store(Arc::new(settings));
 }
 
 impl TurnContext {
@@ -662,6 +678,15 @@ impl TurnContext {
     /// The noninteractive exec client cancels all elicitations.
     pub(crate) fn supports_elicitation(&self) -> bool {
         self.app_server_client_name.as_deref() != Some("codex_exec")
+    }
+
+    pub(super) fn next_step_settings(&self) -> Arc<ResolvedStepSettings> {
+        self.next_step_settings.load_full()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_next_step_settings_for_test(&self, settings: Arc<ResolvedStepSettings>) {
+        self.next_step_settings.store(settings);
     }
 
     /// Captures current model metadata without preparing a step.
@@ -1201,7 +1226,12 @@ impl Session {
         skills_snapshot: HostSkillsSnapshot,
     ) -> TurnContext {
         let model_info = &step_settings.model_info;
-        let session_telemetry_for_context = step_settings.telemetry(session_telemetry);
+        let session_telemetry_for_context = step_settings
+            .telemetry(session_telemetry)
+            .with_app_server_client(
+                session_configuration.app_server_client_name.clone(),
+                session_configuration.app_server_client_version.clone(),
+            );
         let session_source = session_configuration.session_source.clone();
         let available_models = models_manager.try_list_models().unwrap_or_default();
 
@@ -1211,6 +1241,7 @@ impl Session {
         }
         let use_model_token_budget_defaults = self.isolation != SessionIsolation::Explicit
             && per_turn_config.features.enabled(Feature::TokenBudget)
+            && per_turn_config.tool_registry.notes.enabled != Some(false)
             && !has_explicit_settings(&per_turn_config);
         let mut configured_token_budget = per_turn_config.token_budget.take();
         // Both the config layers and the model catalog can supply instruction text.

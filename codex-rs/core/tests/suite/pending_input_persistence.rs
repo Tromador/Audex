@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::suite::agent_control::HostRuntime;
 use crate::suite::scenarios::host_turn_admission::HostAdmission;
+use assert_matches::assert_matches;
 use codex_core::AgentExecutionGuard;
 use codex_core::AgentRuntimeOwnership;
 use codex_core::AgentTurnAdmission;
@@ -58,6 +59,7 @@ use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreFuture;
 use codex_thread_store::ThreadStoreResult;
 use codex_thread_store::UpdateThreadMetadataParams;
+use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::is_remote_test_environment;
 use core_test_support::responses;
 use core_test_support::streaming_sse::StreamingSseChunk;
@@ -320,12 +322,10 @@ async fn steered_input_checkpoint_controls_next_request(
             }))?))
         }
     };
-    assert_eq!(
+    assert_matches!(
         test.codex.start_or_steer_turn(input).await?,
-        TurnInputSubmission::Steered {
-            root_turn_id: turn_id.clone(),
-            turn_id
-        }
+        TurnInputSubmission::Steered { turn_id: actual, root_turn_id: root, user_item_uuid }
+            if actual == turn_id && root == turn_id && user_item_uuid.is_some() == (input_kind == InputKind::User)
     );
     let first_completed = match inference_completion {
         InferenceCompletion::Response => {
@@ -590,6 +590,7 @@ async fn hosted_suspension_preserves_pending_agent_mail_once() -> anyhow::Result
             })
             .await?,
         codex_core::StartIfIdleSubmission::Started {
+            user_item_uuid: None,
             root_turn_id: turn_id.clone(),
             turn_id,
         }
@@ -861,6 +862,91 @@ async fn trigger_during_final_flush_keeps_its_own_lineage() -> anyhow::Result<()
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn additional_context_is_replaced_when_a_steer_reopens_the_turn() -> anyhow::Result<()> {
+    use codex_protocol::protocol::AdditionalContextEntry;
+    use codex_protocol::protocol::AdditionalContextKind;
+    use std::collections::BTreeMap;
+
+    let server = responses::start_mock_server().await;
+    let model = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_assistant_message("answer", "done"),
+                responses::ev_completed("first"),
+            ]),
+            responses::sse(vec![responses::ev_completed("second")]),
+        ],
+    )
+    .await;
+    let store = synchronous_store();
+    let test = test_codex()
+        .with_pre_build_hook(|home| {
+            std::fs::write(home.join("AGENTS.md"), "Use concise answers.")
+                .expect("write global instructions");
+        })
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::AdditionalContextGetter)
+                .expect("enable context getter");
+        })
+        .with_thread_store(store.clone())
+        .with_history_mode(ThreadHistoryMode::Legacy)
+        .build_with_auto_env(&server)
+        .await?;
+    let input = |key: &str| {
+        TurnInputRequest::user_input(vec![UserInput::Text {
+            text: format!("Read {key}."),
+            text_elements: Vec::new(),
+        }])
+        .with_additional_context(BTreeMap::from([(
+            key.to_owned(),
+            AdditionalContextEntry::new("private".into(), AdditionalContextKind::Untrusted),
+        )]))
+    };
+    let flush = Arc::new(Barrier::new(/*n*/ 2));
+    *store.next_flush.lock().await = Some(Arc::clone(&flush));
+    let TurnInputSubmission::Started {
+        turn_id,
+        root_turn_id,
+        ..
+    } = test.codex.start_or_steer_turn(input("one")).await?
+    else {
+        anyhow::bail!("expected a new turn");
+    };
+    timeout(Duration::from_secs(10), flush.wait()).await?;
+    let steer = timeout(
+        Duration::from_secs(10),
+        test.codex.start_or_steer_turn(input("two")),
+    )
+    .await;
+    flush.wait().await;
+    assert_matches!(
+        steer??,
+        TurnInputSubmission::Steered { turn_id: actual, root_turn_id: root, user_item_uuid: Some(_) }
+            if actual == turn_id && root == root_turn_id
+    );
+    wait_for_successful_turn(&test.codex).await;
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].body_contains_text("Use concise answers."));
+    let keys = requests[1]
+        .inputs_of_type("function_call_output")
+        .into_iter()
+        .filter(|item| item["name"] == "deferred_world_state_keys")
+        .map(|item| item["output"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2);
+    for (index, expected) in keys.iter().zip(["one", "two"]) {
+        let index: serde_json::Value = serde_json::from_str(index.as_str().unwrap())?;
+        assert_eq!(index, json!({"keys": [expected]}));
+    }
+    Ok(())
+}
+
 #[test_case(false; "read_only_steer")]
 #[test_case(true; "steer_with_patch")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -898,9 +984,19 @@ async fn steer_during_final_flush_reaches_the_model_before_turn_completion(
     sequence.push(answer_response("second", "answer to the steer"));
     let expected_requests = sequence.len();
     let responses = responses::mount_sse_sequence(&server, sequence).await;
+    let mcp_server = responses::start_mock_server().await;
+    let (calendar, startup) = AppsTestServer::mount_with_startup_control(&mcp_server).await?;
+    let servers = serde_json::from_value(json!({
+        "calendar": {
+            "url": format!("{}/api/codex/ps/mcp", calendar.chatgpt_base_url),
+            "enabled_tools": ["calendar_create_event"],
+        }
+    }))?;
     let store = synchronous_store();
     let test = test_codex()
-        .with_config(|config| {
+        .with_config(move |config| {
+            config.mcp_servers.set(servers).expect("configure calendar");
+            config.mcp_optional_startup_grace = Duration::from_millis(50);
             config
                 .features
                 .enable(Feature::CwdRelativeTurnDiffs)
@@ -921,24 +1017,24 @@ async fn steer_during_final_flush_reaches_the_model_before_turn_completion(
     };
     let flush = Arc::new(Barrier::new(/*n*/ 2));
     *store.next_flush.lock().await = Some(flush.clone());
+    let prompt = user_message("use [$calendar](mcp://calendar)", /*client_id*/ None);
     let TurnInputSubmission::Started {
         turn_id,
         root_turn_id,
+        ..
     } = test
         .codex
-        .start_or_steer_turn(user_message("first prompt", None).with_thread_settings(
-            ThreadSettingsOverrides {
-                approval_policy: Some(AskForApproval::Never),
-                sandbox_policy: Some(SandboxPolicy::DangerFullAccess),
-                ..Default::default()
-            },
-        ))
+        .start_or_steer_turn(prompt.with_thread_settings(ThreadSettingsOverrides {
+            approval_policy: Some(AskForApproval::Never),
+            sandbox_policy: Some(SandboxPolicy::DangerFullAccess),
+            ..Default::default()
+        }))
         .await?
     else {
         panic!("expected a new turn");
     };
 
-    // The regular task returned its first answer and is flushing before it completes the turn.
+    // Pause the final flush after the first answer.
     timeout(Duration::from_secs(10), flush.wait()).await?;
     assert_eq!(responses.requests().len(), 2);
     let mut environment = test.executor_environment().request();
@@ -956,6 +1052,17 @@ async fn steer_during_final_flush_reaches_the_model_before_turn_completion(
         })
         .await?;
     assert_eq!(outcome.await?, TurnSettingsUpdateOutcome::Applied);
+
+    let initial_attempts = startup.initialize_attempts();
+    let release_reconnect = startup.hold_next_successful_initialize();
+    test.codex.submit(Op::RefreshMcpServers).await?;
+    timeout(Duration::from_secs(10), async {
+        while startup.initialize_attempts() == initial_attempts {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
     let steer = timeout(
         Duration::from_secs(10),
         test.codex
@@ -963,13 +1070,23 @@ async fn steer_during_final_flush_reaches_the_model_before_turn_completion(
     )
     .await;
     flush.wait().await;
-    assert_eq!(
+    assert_matches!(
         steer??,
-        TurnInputSubmission::Steered {
-            turn_id: turn_id.clone(),
-            root_turn_id
-        }
+        TurnInputSubmission::Steered { turn_id: actual, root_turn_id: root, user_item_uuid: Some(_) }
+            if actual == turn_id && root == root_turn_id
     );
+
+    // The first prompt's mention still requires calendar after the optional startup grace expires.
+    assert!(
+        timeout(
+            Duration::from_millis(250),
+            responses.wait_for_request(/*index*/ 2)
+        )
+        .await
+        .is_err(),
+        "the steered request must wait for calendar to reconnect"
+    );
+    release_reconnect.send(())?;
 
     let mut saw_steered_answer = false;
     let mut final_diff = String::new();

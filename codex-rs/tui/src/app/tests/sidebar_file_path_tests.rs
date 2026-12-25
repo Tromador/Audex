@@ -48,6 +48,7 @@ async fn split_links(remote: Option<PaneFocus>) -> Result<SplitLinks> {
         moderation: None,
         delivery: None,
         questions: None,
+        intelligent_ui: None,
     };
     app.enqueue_primary_thread_session(
         main.session,
@@ -133,7 +134,12 @@ async fn clicking_a_file_in_the_other_chat_opens_the_file_under_the_pointer() ->
         ..
     } = boxed_future!(split_links(/*remote*/ None)).await?;
     let first = app.config.codex_home.join("parent/first.md");
+    std::fs::write(&first, "# Main chat file\n\n[Next](./second.md)")?;
     let size = tui.terminal.last_known_screen_size;
+    app.observe_pointer(&mut tui, &mouse(MouseEventKind::Moved, column, row));
+    let hover = side_frame(&mut app, &mut tui, size)?;
+    let (passive, _) = hover.lines().next_back().unwrap().split_once('│').unwrap();
+    insta::assert_snapshot!(passive.trim(), @"./first.md");
     let left = MouseButton::Left;
     let down = mouse(MouseEventKind::Down(left), column, row);
     let up = mouse(MouseEventKind::Up(left), column, row);
@@ -155,6 +161,16 @@ async fn clicking_a_file_in_the_other_chat_opens_the_file_under_the_pointer() ->
     assert_eq!(app.focused_document().unwrap().path.to_abs_path()?, first);
     let frame = side_frame(&mut app, &mut tui, size)?;
     assert!(frame.contains("Main chat file"), "{frame}");
+    let view = app.sidebar().unwrap().visible_link_view().unwrap();
+    let gap = usize::from(view.remaining_area().bottom());
+    let (area, _) = view.visible_document_links().next().unwrap();
+    app.observe_pointer(&mut tui, &mouse(MouseEventKind::Moved, area.x, area.y));
+    let hover = side_frame(&mut app, &mut tui, size)?;
+    let (_, preview) = hover.lines().nth(gap).unwrap().split_once('│').unwrap();
+    insta::assert_snapshot!(preview.trim(), @"./second.md");
+    for (before, after) in frame.lines().zip(hover.lines()).skip(gap + 1) {
+        assert_eq!(before.rsplit('│').next(), after.rsplit('│').next());
+    }
 
     // Switch chats while a second request is queued and the first is resolving.
     app.sidebar_mut()
@@ -162,6 +178,7 @@ async fn clicking_a_file_in_the_other_chat_opens_the_file_under_the_pointer() ->
     let link = crate::markdown_render::FileLink {
         path: "./first.md".into(),
         location: None,
+        environment: None,
     };
     app.queue_document_open(&server, child, link.clone());
     let queued = std::iter::from_fn(|| events.try_recv().ok())
@@ -271,6 +288,7 @@ async fn passive_file_error_belongs_to_the_source_chat() -> Result<()> {
         crate::markdown_render::FileLink {
             path: "C:/repo/guide.md".into(),
             location: None,
+            environment: None,
         },
     );
     loop {
@@ -441,9 +459,11 @@ async fn sidebar_file_path_body_click_focuses_without_bypassing_pending_chord() 
 
 #[tokio::test]
 async fn parking_preserves_link_rows_under_the_current_preview_policy() -> Result<()> {
+    use crate::ThreadParamsMode::Embedded;
     use crate::app::owned_transcript::tests::buffer_text;
     use crate::app::side_pane::SidePaneLayout;
     use crate::history_cell::AgentMarkdownCell;
+    use crate::markdown_render::preferences::DocumentLinks;
     use crate::markdown_render::preferences::set_document_links;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -475,7 +495,7 @@ async fn parking_preserves_link_rows_under_the_current_preview_policy() -> Resul
             &cwd,
         ))];
         for previews in [true, false] {
-            set_document_links(previews);
+            set_document_links(DocumentLinks::for_session(Embedded, previews));
             let mut focused = Buffer::empty(area);
             pane.transcript_view
                 .render(area, &mut focused, &pane.transcript_cells);

@@ -60,7 +60,7 @@ async fn max_conversation_width_keeps_fullscreen_shell_links_on_continuation_row
     );
     cell.complete_call(
         "shell",
-        CommandOutput::new(/*exit_code*/ 0, url.into()),
+        CommandOutput::new(/*exit_code*/ 0, format!("\x1b[4m{url}\x1b[0m")),
         std::time::Duration::ZERO,
     );
 
@@ -106,10 +106,15 @@ async fn max_conversation_width_keeps_fullscreen_shell_links_on_continuation_row
     let changed = idle
         .area
         .positions()
-        .filter(|&p| idle[p].fg != hovered[p].fg)
+        .filter(|&p| p.y < size.height - 1 && idle[p].modifier != hovered[p].modifier)
         .map(|p| crate::terminal_hyperlinks::strip_osc8(hovered[p].symbol()))
         .collect::<String>();
     insta::assert_snapshot!(changed, @"https://example.invalid/reports/alpha-bravo-charlie-delta-echo-foxtrot-golf");
+    let screen = transcript_composer::buffer_text(hovered);
+    insta::assert_snapshot!(screen.lines().next_back().unwrap(), @"  https://example.invalid/reports/alpha…");
+    app.observe_pointer(&mut tui, &TuiEvent::FocusLost);
+    render(&mut app, &mut tui)?;
+    assert_eq!(tui.terminal.previous_buffer(), &idle);
     Ok(())
 }
 

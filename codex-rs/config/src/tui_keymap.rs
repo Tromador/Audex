@@ -183,6 +183,10 @@ pub struct TuiGlobalKeymap {
     pub move_divider_right: Option<KeybindingsSpec>,
     /// Zoom or restore the focused pane.
     pub toggle_pane_zoom: Option<KeybindingsSpec>,
+    /// Return to the previous main view.
+    pub back: Option<KeybindingsSpec>,
+    /// Revisit the next main view after going back.
+    pub forward: Option<KeybindingsSpec>,
     /// Open the shared agent-session overview.
     pub open_agents: Option<KeybindingsSpec>,
     /// Open the transcript overlay.
@@ -363,6 +367,8 @@ pub struct TuiVimNormalKeymap {
     pub delete_char: Option<KeybindingsSpec>,
     /// Replace the character under the cursor (`r`).
     pub replace_char: Option<KeybindingsSpec>,
+    /// Toggle the case of the character under the cursor and move right (`~`).
+    pub toggle_case: Option<KeybindingsSpec>,
     /// Repeat the last complete edit (`.`).
     pub repeat_last_change: Option<KeybindingsSpec>,
     /// Delete character under cursor and enter insert mode (`s`).

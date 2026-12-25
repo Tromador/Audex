@@ -55,7 +55,7 @@ pub(super) struct RolloutHistoryPosition {
 }
 
 pub(super) struct StoredTurnRow {
-    pub metadata_position: Option<i64>,
+    pub metadata_source: Option<(ThreadId, i64)>,
     pub position: RolloutHistoryPosition,
     pub turn_id: String,
     pub client_turn_id: Option<String>,
@@ -119,7 +119,7 @@ pub(in crate::local) async fn read_history_head(
     )
     .await?;
     let pool = store.thread_history_db().await?;
-    let mut lineage = LineageWalk::for_history_page(store, thread_id);
+    let mut lineage = LineageWalk::for_history_page(store, thread_id).with_missing_history_replay();
     read_history_head_from_segments(pool, &mut lineage, thread_id).await
 }
 
@@ -138,11 +138,10 @@ pub(in crate::local) async fn list_turns(
     .await?;
     validate_page_size(params.page_size)?;
     let pool = store.thread_history_db().await?;
-    let mut lineage = LineageWalk::for_history_page(store, params.thread_id);
+    let mut lineage =
+        LineageWalk::for_history_page(store, params.thread_id).with_missing_history_replay();
     let page_options = TurnReadOptions {
-        include_sources: options.include_sources
-            && store.turn_metadata_enabled().await
-            && lineage.is_standalone().await?,
+        include_sources: options.include_sources && store.turn_metadata_enabled().await,
         ..options
     };
     let (page, items_revision) = page_turn_rows(pool, &mut lineage, &params, page_options).await?;
@@ -187,7 +186,7 @@ pub(in crate::local) async fn list_turns(
         turns.push((
             ordinal,
             StoredTurn {
-                metadata_position: turn.metadata_position,
+                metadata_source: turn.metadata_source,
                 cursor,
                 turn_id: turn.turn_id,
                 client_turn_id: turn.client_turn_id,
@@ -257,7 +256,8 @@ pub(in crate::local) async fn list_items(
     }
     validate_page_size(params.page_size)?;
     let pool = store.thread_history_db().await?;
-    let mut lineage = LineageWalk::for_history_page(store, params.thread_id);
+    let mut lineage =
+        LineageWalk::for_history_page(store, params.thread_id).with_missing_history_replay();
     let mut page = page_item_rows(pool, &mut lineage, &params).await?;
     hydrate_projected_payloads(
         store,
@@ -436,7 +436,10 @@ pub(super) fn serialize_cursor(
     .map_err(super::thread_history_error)
 }
 
-pub(super) fn stored_turn_row(row: sqlx::sqlite::SqliteRow) -> ThreadStoreResult<StoredTurnRow> {
+pub(super) fn stored_turn_row(
+    rollout: ThreadId,
+    row: sqlx::sqlite::SqliteRow,
+) -> ThreadStoreResult<StoredTurnRow> {
     let status = match row.try_get::<String, _>("status")?.as_str() {
         "completed" => StoredTurnStatus::Completed,
         "interrupted" => StoredTurnStatus::Interrupted,
@@ -455,7 +458,9 @@ pub(super) fn stored_turn_row(row: sqlx::sqlite::SqliteRow) -> ThreadStoreResult
         .transpose()
         .map_err(super::thread_history_error)?;
     Ok(StoredTurnRow {
-        metadata_position: row.try_get("metadata_position")?,
+        metadata_source: row
+            .try_get::<Option<i64>, _>("metadata_position")?
+            .map(|position| (rollout, position)),
         position: RolloutHistoryPosition {
             rollout_ordinal: row.try_get("rollout_ordinal")?,
         },

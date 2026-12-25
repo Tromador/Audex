@@ -115,7 +115,7 @@ impl App {
                 }
             }
         } else {
-            BlankRelease::Unsubscribing(Box::pin(server.thread_unsubscribe(thread_id)))
+            BlankRelease::Unsubscribing(server.blank_unsubscribe(thread_id))
         };
         self.threads
             .overview
@@ -319,6 +319,7 @@ impl App {
                 environment.map(|env| (owner, env)),
             ),
         };
+        self.cancel_cloud_selection();
         self.cancel_cloud_inventory_refresh(backends.session_at(slot))
             .await;
         let destination = backends.session_at_mut(slot);
@@ -511,6 +512,8 @@ impl App {
             tui,
             destination,
             PreparedFreshSession {
+                provider_fallback: choices.provider_fallback,
+                provider_warning: choices.provider_warning,
                 started,
                 thread,
                 config,
@@ -809,7 +812,7 @@ impl App {
         self.chat_widget.statusline_blocked_by_policy =
             bootstrap.required_statusline_enabled == Some(false);
         self.model_catalog = Arc::new(
-            ModelCatalog::new(bootstrap.available_models, bootstrap.catalog_provider)
+            ModelCatalog::from_catalogs(host.catalogs.clone())
                 .for_backend(host.backend_id(), &mut self.provider_writes)
                 .with_collaboration_modes(bootstrap.collaboration_modes),
         );
@@ -931,21 +934,26 @@ impl App {
                 );
                 return Ok(AppRunControl::Continue);
             };
-            let Some(destination_slot) = backends.listening_slot(owner) else {
+            let Some(destination_slot) = backends.slot(owner) else {
                 self.add_session_picker_error(
                     "The connection for this conversation is unavailable. Open the session picker again.".into(),
                 );
                 return Ok(AppRunControl::Continue);
             };
+            let available = backends.accepts_requests(destination_slot);
             let destination = backends.session_at_mut(destination_slot);
+            self.cancel_cloud_selection();
             self.cancel_cloud_inventory_refresh(destination).await;
-            let enabled_at_startup = self.chat_widget.statusline_feature_enabled;
-            let warm = match self
-                .prepare_loaded_root(tui, destination, key, &settings, /*picker*/ true)
-                .await
-            {
-                Ok(warm) => warm,
-                Err(control) => return Ok(control),
+            let warm = if available {
+                match self
+                    .prepare_loaded_root(tui, destination, key, &settings, /*picker*/ true)
+                    .await
+                {
+                    Ok(warm) => warm,
+                    Err(control) => return Ok(control),
+                }
+            } else {
+                None
             };
             if let Some(prepared) = warm
                 && let Some(_handoff) = self
@@ -967,24 +975,20 @@ impl App {
                 self.bind_backend_workspace(destination, self.config.cwd.to_path_buf());
                 return Ok(AppRunControl::Continue);
             }
-            let prepare = async {
-                let mut bootstrap = destination.bootstrap(&settings.config).await?;
-                bootstrap
-                    .check_managed_statusline(destination, enabled_at_startup)
-                    .await;
-                Ok::<_, color_eyre::Report>(bootstrap)
-            };
-            let bootstrap = match self.wait_for_opening_task(tui, prepare).await {
+            let bootstrap = match self
+                .bootstrap_for_backend_switch(tui, backends, destination_slot, &settings)
+                .await
+            {
                 Ok(bootstrap) => bootstrap,
                 Err(error) if error.is::<super::cloud_open::Canceled>() => {
                     return Ok(AppRunControl::Continue);
                 }
                 Err(error) => {
-                    let message = format!("Failed to prepare the conversation: {error}");
-                    self.add_session_picker_error(message);
+                    self.add_session_picker_error(error.to_string());
                     return Ok(AppRunControl::Continue);
                 }
             };
+            let destination = backends.session_at_mut(destination_slot);
             let prepared = match self
                 .prepare_target_session(tui, destination, &target, ResumeSource::Backend(&settings))
                 .await

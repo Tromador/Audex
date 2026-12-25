@@ -502,10 +502,7 @@ impl McpRequestProcessor {
             let auth = mcp_manager.auth_manager().auth().await;
             let runtime_auth = mcp_manager.runtime_auth_for_config(&config);
             let (mcp_config, runtime_context) = match thread.as_ref() {
-                Some(thread) if detail == McpSnapshotDetail::ToolsAndAuthOnly => {
-                    thread.mcp_status_config_and_context(&config).await
-                }
-                Some(thread) => thread.runtime_mcp_config_and_context(&config).await,
+                Some(thread) => thread.mcp_status_config_and_context(&config).await,
                 None => (
                     mcp_manager
                         .runtime_config(McpServerContributionContext::global(&config))
@@ -532,22 +529,9 @@ impl McpRequestProcessor {
                 &params,
             )?;
             let page: HashSet<_> = keys.iter().cloned().collect();
-            let mut snapshot = match &thread {
-                Some(thread)
-                    if detail == McpSnapshotDetail::ToolsAndAuthOnly && !page.is_empty() =>
-                {
-                    thread
-                        .matching_mcp_status_snapshot(
-                            &mcp_config,
-                            auth.as_ref(),
-                            &page,
-                            &runtime_context,
-                        )
-                        .await
-                }
-                _ => McpServerStatusSnapshot::default(),
-            };
-            // Enterprise-managed servers use the credentials on their admitted thread connection.
+            let mut snapshot = McpServerStatusSnapshot::default();
+            // Enterprise-managed servers need the credentials on their admitted thread connection.
+            // Reading them can refresh the runtime, so select reusable connections afterwards.
             if let Some(thread) = &thread
                 && mcp_config.xaa_enabled
             {
@@ -574,21 +558,45 @@ impl McpRequestProcessor {
                     snapshot.extend(selected);
                 }
             }
-            servers.retain(|key, _| page.contains(key) && !snapshot.server_keys.contains(key));
-            snapshot.extend(
-                collect_mcp_server_status_snapshot_with_detail(
-                    &mcp_config,
-                    auth.as_ref(),
-                    Some(&self.auth_manager),
-                    runtime_auth,
-                    runtime_context,
-                    mcp_manager.codex_apps_tools_cache(),
-                    mcp_manager.tool_catalog_cache(),
-                    detail,
-                    servers,
-                )
-                .await,
+            let reusable = match &thread {
+                Some(thread) if !page.is_empty() => {
+                    thread
+                        .select_mcp_status_servers(
+                            &mcp_config,
+                            auth.as_ref(),
+                            &page,
+                            &runtime_context,
+                        )
+                        .await
+                }
+                _ => None,
+            };
+            // Reserve the thread's servers before discovery so it can't start duplicates.
+            servers.retain(|key, _| {
+                page.contains(key)
+                    && !snapshot.server_keys.contains(key)
+                    && reusable
+                        .as_ref()
+                        .is_none_or(|selection| !selection.contains(key))
+            });
+            let discover = collect_mcp_server_status_snapshot_with_detail(
+                &mcp_config,
+                auth.as_ref(),
+                Some(&self.auth_manager),
+                runtime_auth,
+                runtime_context,
+                mcp_manager.codex_apps_tools_cache(),
+                mcp_manager.tool_catalog_cache(),
+                detail,
+                servers,
             );
+            if let Some(selection) = reusable {
+                let (live, fresh) = tokio::join!(selection.snapshot(detail), discover);
+                snapshot.extend(live);
+                snapshot.extend(fresh);
+            } else {
+                snapshot.extend(discover.await);
+            }
             // Discovery can finish a thread connection's startup after we select the page.
             runtime_statuses = match thread.as_ref() {
                 Some(thread) if !keys.is_empty() => {

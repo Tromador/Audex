@@ -6151,6 +6151,26 @@
           "properties": {
             "method": {
               "enum": [
+                "model/list/changed"
+              ],
+              "title": "Model/list/changedNotificationMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/ModelListChangedNotification"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "title": "Model/list/changedNotification",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
                 "remoteControl/status/changed"
               ],
               "title": "RemoteControl/status/changedNotificationMethod",
@@ -9933,6 +9953,12 @@
             ]
           },
           "allowWebmcp": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "bypassNetworkSandboxPolicy": {
             "type": [
               "boolean",
               "null"
@@ -18118,6 +18144,20 @@
         ],
         "type": "object"
       },
+      "ModelListChangedNotification": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The default provider or its model list changed. Repeat `model/list` with the same filters and no `cursor` to start from the first page.",
+        "properties": {
+          "modelProvider": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "modelProvider"
+        ],
+        "title": "ModelListChangedNotification",
+        "type": "object"
+      },
       "ModelListParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -20570,6 +20610,17 @@
               "integer",
               "null"
             ]
+          },
+          "installedPath": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/LegacyAppPathString"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absolute path on the app-server host to the installed package, when resolved."
           },
           "interface": {
             "anyOf": [
@@ -25649,6 +25700,51 @@
       "ThreadId": {
         "type": "string"
       },
+      "ThreadImageRef": {
+        "properties": {
+          "height": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "index": {
+            "description": "Position in the full user content array, or zero for a generated image.",
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "itemId": {
+            "type": "string"
+          },
+          "sourceKey": {
+            "description": "Client message ID and zero-based image attachment position, if available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turnId": {
+            "type": "string"
+          },
+          "width": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "itemId",
+          "turnId"
+        ],
+        "type": "object"
+      },
       "ThreadInjectItemsParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -27994,6 +28090,10 @@
                 ],
                 "title": "ExistingCallThreadRealtimeStartTransportType",
                 "type": "string"
+              },
+              "useVoiceBackendObserver": {
+                "description": "Use Voice Backend for the observer connection (requires realtime v3). Defaults to false.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -29901,7 +30001,7 @@
             "type": "object"
           },
           {
-            "description": "Read the original steering input at this index for preview bytes.",
+            "description": "Older records require reading the original steering input at this index.",
             "properties": {
               "clientId": {
                 "description": "Original message ID supplied by the client, only at content index zero.",
@@ -29914,6 +30014,26 @@
                 "format": "uint32",
                 "minimum": 0.0,
                 "type": "integer"
+              },
+              "detail": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ImageDetail"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "imageRef": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ThreadImageRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "type": {
                 "enum": [
@@ -29968,10 +30088,27 @@
                   "null"
                 ]
               },
+              "generationId": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "hasPanoramaPrompt": {
                 "type": [
                   "boolean",
                   "null"
+                ]
+              },
+              "imageRef": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ThreadImageRef"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "savedPath": {

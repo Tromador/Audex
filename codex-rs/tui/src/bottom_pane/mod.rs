@@ -23,6 +23,7 @@
 //! input dismisses transient searches and restores the draft they temporarily replaced.
 pub(crate) use chat_composer::CommandPopupPlacement;
 pub(crate) use chat_composer::ComposerRenderOptions;
+pub(crate) use chat_composer::TranscriptFocus;
 pub(crate) use chat_composer::TranscriptFooter;
 pub(crate) use chat_composer::composer_layout::FooterLayout;
 pub(crate) use chat_composer::find_next_mention_token_range;
@@ -57,7 +58,7 @@ use crate::render::renderable::RenderableItem;
 use crate::terminal_palette::effective_stdout_color_level;
 use crate::terminal_program_status::ProgramStatusKind;
 use crate::tui::FrameRequester;
-pub(crate) const ARCHIVE_CONFIRMATION_VIEW_ID: &str = "archive-confirmation";
+pub(crate) const SESSION_CONFIRMATION_VIEW_ID: &str = "session-confirmation";
 pub(crate) const STATUS_VIEW_ID: &str = "status";
 pub(crate) use bottom_pane_view::BottomPaneView;
 pub(crate) use bottom_pane_view::ViewCompletion;
@@ -79,6 +80,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use std::time::Duration;
 use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 mod action_required_title;
 mod actionable_banner;
@@ -582,16 +584,21 @@ impl BottomPane {
         self.request_redraw();
     }
 
+    pub(crate) fn restart_open_search(&self) {
+        self.composer.restart_open_search();
+    }
+
     pub(crate) fn task_mentions_enabled(&self) -> bool {
         self.composer.task_mentions_enabled()
     }
 
     pub(crate) fn on_task_search_result(
         &mut self,
-        query: &str,
+        query: Option<&str>,
+        cloud: bool,
         matches: Vec<crate::task_mentions::TaskMention>,
     ) {
-        self.composer.on_task_search_result(query, matches);
+        self.composer.on_task_search_result(query, cloud, matches);
         self.request_redraw();
     }
 
@@ -837,6 +844,25 @@ impl BottomPane {
         self.view_stack.last().map(std::convert::AsRef::as_ref)
     }
 
+    /// A temporary dialog can cover the current screen without leaving it.
+    pub(crate) fn main_screen(&self) -> Option<crate::app::MainScreen> {
+        self.view_stack
+            .iter()
+            .rev()
+            .find_map(|view| view.main_screen())
+    }
+
+    pub(crate) fn dismiss_main_screen(&mut self) {
+        if self
+            .active_view()
+            .and_then(BottomPaneView::main_screen)
+            .is_some()
+        {
+            self.pop_active_view_with_completion(/*completion*/ None);
+            self.request_redraw();
+        }
+    }
+
     pub(crate) fn current_patch_approval(&self) -> Option<&ApplyPatchApprovalRequest> {
         self.view_stack
             .iter()
@@ -849,11 +875,15 @@ impl BottomPane {
             self.cancel_vim_count();
         }
         self.key_chord_reset_requested = true;
-        // A prompt replacing an archive decision must not consume its keys or
-        // reveal an armed archive choice when the new prompt closes.
-        if self.active_view_id() == Some(ARCHIVE_CONFIRMATION_VIEW_ID) {
+        // A prompt replacing a session decision must not consume its keys or
+        // reveal an armed destructive choice when the new prompt closes.
+        if self.active_view_id() == Some(SESSION_CONFIRMATION_VIEW_ID) {
             self.view_stack.pop();
             self.prompt_needs_redraw = true;
+        }
+        // History already owns the return path between main screens.
+        if view.main_screen().is_some() {
+            self.dismiss_main_screen();
         }
         self.view_stack.push(view);
         self.schedule_active_view_frame();
@@ -864,7 +894,7 @@ impl BottomPane {
         if let Some(view) = self.view_stack.pop() {
             // Input can still target the last frame even if another prompt arrives
             // and resolves before the next draw.
-            self.prompt_needs_redraw |= view.view_id() == Some(ARCHIVE_CONFIRMATION_VIEW_ID);
+            self.prompt_needs_redraw |= view.view_id() == Some(SESSION_CONFIRMATION_VIEW_ID);
             match completion {
                 Some(ViewCompletion::Accepted) => {
                     while self
@@ -986,7 +1016,7 @@ impl BottomPane {
             self.handle_draft_handoff_key(key, /*allow_submit*/ false);
             return InputResult::None;
         }
-        self.prompt_needs_redraw |= self.active_view_id() == Some(ARCHIVE_CONFIRMATION_VIEW_ID);
+        self.prompt_needs_redraw |= self.active_view_id() == Some(SESSION_CONFIRMATION_VIEW_ID);
         self.view_stack.clear();
         self.warnings_view = None;
         self.clear_delayed_prompts();
@@ -1092,10 +1122,10 @@ impl BottomPane {
                 )
             };
 
-            let archive_complete =
-                view_complete && self.active_view_id() == Some(ARCHIVE_CONFIRMATION_VIEW_ID);
-            if archive_complete || self.queued_prompt_needs_draw() {
-                let suppression = if archive_complete {
+            let confirmation_complete =
+                view_complete && self.active_view_id() == Some(SESSION_CONFIRMATION_VIEW_ID);
+            if confirmation_complete || self.queued_prompt_needs_draw() {
+                let suppression = if confirmation_complete {
                     ActivationKeySuppression::PressOnlyFallback
                 } else {
                     ActivationKeySuppression::ViewTransition
@@ -1168,7 +1198,7 @@ impl BottomPane {
             return view.keymap_contexts();
         }
         if let Some(view) = self.view_stack.last() {
-            view.keymap_contexts()
+            view.active_keymap_contexts()
         } else if let Some(questions) = self.questions.as_ref().filter(|q| q.expanded) {
             questions.keymap_contexts()
         } else {
@@ -1224,21 +1254,22 @@ impl BottomPane {
         }
     }
 
-    pub fn handle_paste(&mut self, pasted: String) {
+    /// Only an empty paste delivered to the draft may request a clipboard image.
+    pub fn handle_paste(&mut self, pasted: String) -> bool {
         self.interrupt_config_editor_transition();
         if !pasted.is_empty() {
             self.record_composer_activity_at(Instant::now());
         }
         if self.warnings_active() {
             self.request_redraw();
-            return;
+            return false;
         }
         if self.view_stack.is_empty()
             && let Some(questions) = self.questions.as_mut().filter(|q| q.expanded)
         {
             questions.handle_paste(pasted);
             self.request_redraw();
-            return;
+            return false;
         }
         if let Some(view) = self.view_stack.last_mut() {
             let needs_redraw = view.handle_paste(pasted);
@@ -1250,11 +1281,14 @@ impl BottomPane {
             if needs_redraw || view_complete {
                 self.request_redraw();
             }
+            false
         } else {
+            let try_image = pasted.is_empty() && !self.composer.popup_active();
             let needs_redraw = self.composer.handle_paste(pasted);
             if needs_redraw {
                 self.request_redraw();
             }
+            try_image && !self.composer.popup_active() && self.composer.accepts_image_paste()
         }
     }
 
@@ -2231,7 +2265,7 @@ impl BottomPane {
 
     pub(crate) fn prepare_composer_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {
         if event.kind != crossterm::event::MouseEventKind::Moved
-            && self.active_view_id() != Some(ARCHIVE_CONFIRMATION_VIEW_ID)
+            && self.active_view_id() != Some(SESSION_CONFIRMATION_VIEW_ID)
         {
             self.view_transition_key_guard = None;
         }
@@ -2263,7 +2297,12 @@ impl BottomPane {
         let reported_repeats_only = match suppression {
             ActivationKeySuppression::ViewTransition => self.enhanced_keys_supported,
             ActivationKeySuppression::ReportedRepeats => true,
-            ActivationKeySuppression::PressOnlyFallback => self.reports_key_releases(),
+            ActivationKeySuppression::PressOnlyFallback => {
+                // Enhanced terminals can still send held Enter and Backspace as plain CR and DEL.
+                self.reports_key_releases()
+                    && key != key_hint::plain(KeyCode::Enter)
+                    && key != key_hint::plain(KeyCode::Backspace)
+            }
         };
         self.view_transition_key_guard = Some(ActivationKeyGuard::new_at(
             key,
@@ -2590,9 +2629,13 @@ impl BottomPane {
         }
     }
 
-    pub(crate) fn reserve_image_paste(&mut self, cancel: tokio_util::sync::CancellationToken) {
+    pub(crate) fn accepts_image_paste(&self) -> bool {
+        self.completion_can_yield_focus() && self.composer.accepts_image_paste()
+    }
+
+    pub(crate) fn reserve_image_paste(&mut self, cancel: CancellationToken, implicit: bool) {
         self.prepare_composer_clipboard_paste();
-        self.composer.reserve_image_paste(cancel);
+        self.composer.reserve_image_paste(cancel, implicit);
     }
 
     pub(crate) fn image_paste_is_current(&self) -> bool {
@@ -2897,9 +2940,7 @@ impl BottomPane {
             // Clip spacing and hints before activity and previews when the composer is tall.
             let above_composer = if let Some(gap) = options.composer_gap {
                 let mut column = FlexRenderable::new();
-                // A working tip uses the spare row in the activity block. This keeps
-                // the block the same height as the completion summary that replaces it.
-                if has_status_or_footer && working_tip.is_none() {
+                if has_status_or_footer {
                     column.push(/*flex*/ 1, RenderableItem::Owned("".into()));
                 }
                 column.push(/*flex*/ 0, RenderableItem::Owned(activity));
@@ -2935,6 +2976,12 @@ impl BottomPane {
             flex2.push(/*flex*/ 0, composer);
             RenderableItem::Owned(Box::new(flex2))
         }
+    }
+
+    pub(crate) fn can_preview_link(&self) -> bool {
+        !self.image_paste_is_current()
+            && self.composer.custom_footer_height().is_none()
+            && self.composer.empty_state_composer().is_some()
     }
 
     pub(crate) fn show_footer_flash(&mut self, line: Line<'static>, duration: Duration) {
@@ -3109,6 +3156,7 @@ mod tests {
     fn exec_request() -> ApprovalRequest {
         ApprovalRequest::Exec(ExecApprovalRequest {
             kind: Default::default(),
+            has_command_row: false,
             thread_id: codex_protocol::ThreadId::new(),
             thread_label: None,
             id: "1".to_string(),
@@ -4837,7 +4885,7 @@ mod tests {
         }));
         pane.push_view(Box::new(PasteCompletesView::default()));
 
-        pane.handle_paste("hello".to_string());
+        assert!(!pane.handle_paste(String::new()));
 
         assert!(
             pane.view_stack.is_empty(),

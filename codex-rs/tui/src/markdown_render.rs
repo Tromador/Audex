@@ -87,9 +87,10 @@ mod inline_directives;
 mod list_spacing;
 mod local_links;
 pub(crate) use local_links::FileLink;
+pub(crate) use local_links::PreviewTarget;
 pub(crate) use local_links::SourceLocation;
 pub(crate) use local_links::is_markdown_file;
-pub(crate) use local_links::sidebar_file_link;
+pub(crate) use local_links::trim_trailing_local_path_separator;
 mod math;
 mod question_preview;
 pub(crate) use question_preview::question_preview;
@@ -118,6 +119,70 @@ mod list_spacing_tests;
 mod task_list_tests;
 pub(crate) use web_links::hide_web_link_destination;
 
+/// Protect standalone displays even when a link or code span prevents typesetting.
+/// Prose such as "echo $$" affects streaming lookahead but must not hide a question.
+#[cfg(test)]
+pub(crate) fn question_math_ranges(input: &str, options: Options) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if input.contains("$$") || input.contains("\\[") {
+        math::MathMarkdown::scan(
+            input,
+            options,
+            /*width*/ None,
+            /*render_math*/ false,
+            |range| ranges.push(range),
+        );
+    }
+    ranges
+}
+
+/// Markdown that must not be reinterpreted as directives or math, in source order.
+/// Report enclosing tags during the same pass so each caller can use its own
+/// boundaries (e.g. individual list items for question markers).
+pub(crate) fn literal_ranges(
+    input: &str,
+    options: Options,
+    mut on_container: impl FnMut(Tag<'_>, Range<usize>),
+) -> Vec<Range<usize>> {
+    // RefDefs keeps only the first definition per label. All definitions, even
+    // duplicates, are omitted from the event stream, including inside lists.
+    let definition_gap = |start: usize, end: usize| {
+        let mut gap = input.get(start..end)?;
+        // The next text event can omit a leading escape such as the '\' in '\['.
+        // Only protect whole lines, including an unterminated final definition.
+        if end != input.len() {
+            gap = gap.rsplit_once(['\r', '\n'])?.0;
+        }
+        gap.contains("]:").then_some(start..start + gap.len())
+    };
+    let mut literals = Vec::new();
+    let mut covered = 0;
+    for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
+        // Only lists and quotes can contain definitions. Other blocks cover
+        // even source the parser omits, such as extra cells in a table row.
+        let (start, end) = match event {
+            Event::Start(Tag::List(_) | Tag::Item | Tag::BlockQuote) => (range.start, range.start),
+            Event::End(_) => (range.end, range.end),
+            _ => (range.start, range.end),
+        };
+        literals.extend(definition_gap(covered, start));
+        covered = covered.max(end);
+        match event {
+            Event::Code(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_)
+            | Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => {
+                literals.push(range);
+            }
+            Event::Start(tag) => on_container(tag, range),
+            _ => {}
+        }
+    }
+    literals.extend(definition_gap(covered, input.len()));
+    literals.sort_unstable_by_key(|range| range.start);
+    literals
+}
+
 /// Find file destinations in source order, including Codex file citations.
 pub(crate) fn file_links(input: &str, cwd: Option<&Path>) -> Vec<FileLink> {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
@@ -131,7 +196,7 @@ pub(crate) fn file_links(input: &str, cwd: Option<&Path>) -> Vec<FileLink> {
     for (event, range) in DecodedTextMerge::new(events) {
         match event {
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                links.extend(sidebar_file_link(&dest_url));
+                links.extend(local_links::sidebar_file_link(&dest_url));
                 literal_depth += 1;
             }
             Event::Start(Tag::CodeBlock(_)) => literal_depth += 1,
@@ -150,11 +215,29 @@ pub(crate) fn file_links(input: &str, cwd: Option<&Path>) -> Vec<FileLink> {
             _ => {}
         }
     }
+    links.retain(|link| link.target() != PreviewTarget::Folder);
     links
 }
 
+/// Only the Cloud reader understands sandbox paths. Keep the scheme out of
+/// the local image loader and the local Files chooser.
+pub(crate) fn sidebar_file_link(destination: &str) -> Option<FileLink> {
+    let Some(path) = destination.strip_prefix("sandbox:") else {
+        return local_links::sidebar_file_link(destination);
+    };
+    // Do not let native path normalization turn a POSIX filename into a subdirectory.
+    if preferences::document_links() != preferences::DocumentLinks::Cloud
+        || !path.starts_with('/')
+        || path.len() > 8192
+        || urlencoding::decode(path).ok()?.contains('\\')
+    {
+        return None;
+    }
+    local_links::sidebar_file_link(path)
+}
+
 pub(crate) fn hide_reader_link_destination(destination: &str) -> bool {
-    hide_web_link_destination(destination) || local_links::sidebar_file_link(destination).is_some()
+    hide_web_link_destination(destination) || sidebar_file_link(destination).is_some()
 }
 use web_links::style_bare_links;
 
@@ -537,6 +620,12 @@ struct LinkState {
     local_label: Vec<(Span<'static>, Vec<crate::markdown_copy::Inline>)>,
 }
 
+/// The first child bounds the source prefix where pulldown-cmark can omit a task marker.
+struct ListItemPrefix {
+    end: usize,
+    own_line: bool,
+}
+
 /// Stateful pulldown-cmark event consumer that builds styled `ratatui` output.
 ///
 /// Tracks inline style nesting, indent/blockquote context, list numbering,
@@ -645,16 +734,36 @@ impl<'a, 'policy> Writer<'a, 'policy> {
     where
         I: Iterator<Item = (Event<'a>, Range<usize>)>,
     {
-        while let Some((ev, range)) = iter.next() {
-            self.handle_event(ev, range, iter);
+        let mut events = iter.peekable();
+        while let Some((event, range)) = events.next() {
+            let item_prefix = if matches!(event, Event::Start(Tag::Item)) {
+                events.peek().map(|(first, child_range)| match first {
+                    Event::End(TagEnd::Item) => ListItemPrefix {
+                        end: range.end,
+                        own_line: true,
+                    },
+                    _ => ListItemPrefix {
+                        end: child_range.start,
+                        own_line: matches!(
+                            first,
+                            Event::Start(Tag::List(_) | Tag::HtmlBlock) | Event::Rule
+                        ),
+                    },
+                })
+            } else {
+                None
+            };
+            self.handle_event(event, range, item_prefix);
         }
         self.flush_current_line();
     }
 
-    fn handle_event<I>(&mut self, event: Event<'a>, range: Range<usize>, iter: &mut I)
-    where
-        I: Iterator<Item = (Event<'a>, Range<usize>)>,
-    {
+    fn handle_event(
+        &mut self,
+        event: Event<'a>,
+        range: Range<usize>,
+        item_prefix: Option<ListItemPrefix>,
+    ) {
         let source = self
             .code_sources
             .iter()
@@ -688,7 +797,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                     let prefix = self.copy_prefix(/*pending_marker_line*/ false).len();
                     self.blocks.push(kind, prefix);
                 }
-                self.start_tag(tag, range, iter);
+                self.start_tag(tag, range, item_prefix);
             }
             Event::End(tag) => {
                 self.end_tag(tag, range);
@@ -755,10 +864,12 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         self.push_line(Line::default());
     }
 
-    fn start_tag<I>(&mut self, tag: Tag<'a>, range: Range<usize>, iter: &mut I)
-    where
-        I: Iterator<Item = (Event<'a>, Range<usize>)>,
-    {
+    fn start_tag(
+        &mut self,
+        tag: Tag<'a>,
+        range: Range<usize>,
+        item_prefix: Option<ListItemPrefix>,
+    ) {
         match tag {
             Tag::Paragraph => self.start_paragraph(),
             Tag::Heading { level, .. } => self.start_heading(level),
@@ -796,35 +907,22 @@ impl<'a, 'policy> Writer<'a, 'policy> {
             }
             Tag::Item => {
                 self.start_item();
-                if let Some((next, next_range)) = iter.next() {
-                    // Recover markers consumed without an event before block content or empty items.
-                    let content_start = if matches!(next, Event::End(TagEnd::Item)) {
-                        range.end
-                    } else {
-                        next_range.start
-                    };
-                    if preferences::current().lists
-                        && let Some(prefix) = self.input.get(range.start..content_start)
-                        && let Some(prefix) = prefix.lines().next()
-                        && let Some((_, marker)) = prefix.trim().split_once(char::is_whitespace)
-                        && let Some(checked) = match marker.trim() {
-                            "[ ]" => Some(false),
-                            "[x]" | "[X]" => Some(true),
-                            _ => None,
-                        }
-                    {
-                        self.last_task_marker_end = content_start;
-                        self.task_list_marker(checked);
-                        if matches!(
-                            next,
-                            Event::Start(Tag::List(_) | Tag::HtmlBlock)
-                                | Event::End(TagEnd::Item)
-                                | Event::Rule
-                        ) {
-                            self.push_line(Line::default());
-                        }
+                if let Some(item_prefix) = item_prefix
+                    && preferences::current().lists
+                    && let Some(prefix) = self.input.get(range.start..item_prefix.end)
+                    && let Some(prefix) = prefix.lines().next()
+                    && let Some((_, marker)) = prefix.trim().split_once(char::is_whitespace)
+                    && let Some(checked) = match marker.trim() {
+                        "[ ]" => Some(false),
+                        "[x]" | "[X]" => Some(true),
+                        _ => None,
                     }
-                    self.handle_event(next, next_range, iter);
+                {
+                    self.last_task_marker_end = item_prefix.end;
+                    self.task_list_marker(checked);
+                    if item_prefix.own_line {
+                        self.push_line(Line::default());
+                    }
                 }
             }
             Tag::Emphasis => self.push_inline_style(self.styles.emphasis),
@@ -2448,7 +2546,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         if let Some(mut link) = self.link.take() {
             if link.style_label
                 && !link.has_visible_label
-                && local_links::sidebar_file_link(&link.destination).is_some()
+                && sidebar_file_link(&link.destination).is_some()
             {
                 link.local_target_display = Some(
                     render_local_link_target(&link.destination, self.cwd.as_deref())
@@ -2546,7 +2644,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
 
     fn label_document_path(&self) -> Option<FileLink> {
         let link = self.link.as_ref().filter(|link| link.style_label)?;
-        local_links::sidebar_file_link(&link.destination)
+        sidebar_file_link(&link.destination)
     }
 
     fn document_label_span(&self, span: Span<'static>, path: FileLink) -> HyperlinkLine {

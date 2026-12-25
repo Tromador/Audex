@@ -921,6 +921,7 @@ async fn legacy_terminal_recovers_vim_escape_before_normal_commands() -> Result<
             "ab",
         ),
         (KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), "abc"),
+        (KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT), "abc"),
     ] {
         let (mut app, mut tui, mut app_server) = chord_app().await?;
         app.chat_widget.toggle_vim_mode_and_notify();
@@ -2334,6 +2335,7 @@ async fn sidebar_chooser_preserves_the_parent_draft_and_starts_a_side_chat() -> 
         .insert(sibling, crate::app::side::SideThreadState::new(parent));
     let request = uuid::Uuid::new_v4();
     app.sidebar_mut().creation = Some(crate::app::sidebar::SideCreation {
+        saved: None,
         owner: server.backend_id(),
         state: crate::app::sidebar::CreationState::Waiting {
             request,

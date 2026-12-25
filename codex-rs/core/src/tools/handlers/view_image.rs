@@ -143,7 +143,7 @@ impl ViewImageHandler {
             }
         };
 
-        let turn_environment = selected_executor(&environments, &step_context.environments)?;
+        let turn_environment = selected_executor(&environments, &step_context)?;
         let path_uri = turn_environment.cwd().join(&path).map_err(|err| {
             FunctionCallError::RespondToModel(format!(
                 "unable to resolve image path `{path}` against environment cwd `{}`: {err}",
@@ -212,9 +212,9 @@ impl ViewImageHandler {
         }
 
         let item = TurnItem::ImageView(ImageViewItem {
-            environment_id: None,
             id: call_id.into(),
             path: path_uri,
+            environment_id: Some(turn_environment.selection.environment_id.clone()),
         });
         session.emit_turn_item_started(turn.as_ref(), &item).await;
         session.emit_turn_item_completed(turn.as_ref(), item).await;

@@ -86,6 +86,8 @@ pub(super) async fn completed_history_app(
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                content_format: None,
+                rendering: None,
             }),
         ];
         events.extend(items.into_iter().map(|item| {
@@ -705,8 +707,8 @@ async fn closing_the_first_preview_restores_the_draft_and_keeps_the_file_availab
         &mut server,
         thread_id,
         original_path,
-        path,
-        /*location*/ None,
+        path.into(),
+        crate::markdown_render::PreviewTarget::Unknown,
         /*focus*/ true,
     ))
     .await?;
@@ -735,7 +737,7 @@ async fn closing_the_first_preview_restores_the_draft_and_keeps_the_file_availab
         .entries
         .iter()
         .map(|file| {
-            std::path::Path::new(&file.path)
+            std::path::Path::new(file.as_str())
                 .file_name()
                 .and_then(|name| name.to_str())
         })
@@ -801,7 +803,7 @@ async fn sidebar_files_load_older_items_without_advancing_transcript_history() -
                 files
                     .entries
                     .iter()
-                    .any(|entry| entry.path.ends_with("earlier.md"))
+                    .any(|entry| entry.as_str().ends_with("earlier.md"))
             })
     };
     assert!(!has_earlier_file(&app));

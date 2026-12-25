@@ -2315,6 +2315,11 @@ pub struct AgentMessageContentDeltaEvent {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
+    /// Lets App Server withhold raw source even if it missed the item start.
+    #[serde(skip)]
+    #[ts(skip)]
+    #[schemars(skip)]
+    pub content_format: Option<crate::items::AgentMessageFormat>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
@@ -3742,6 +3747,9 @@ pub struct SessionMeta {
     pub subagent_history_start_ordinal: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_agent_version: Option<MultiAgentVersion>,
+    /// Whether this session uses short environment IDs. Older sessions keep registered IDs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_environment_ids: bool,
     /// Initial context-window identity for consumers that tail rollout JSONL before compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<SessionContextWindow>,
@@ -3779,6 +3787,7 @@ impl Default for SessionMeta {
             history_base: None,
             subagent_history_start_ordinal: None,
             multi_agent_version: None,
+            short_environment_ids: false,
             context_window: None,
         }
     }
@@ -4317,7 +4326,7 @@ pub struct PatchApplyBeginEvent {
     /// If true, there was no ApplyPatchApprovalRequest for this patch.
     pub auto_approved: bool,
     /// The changes to be applied.
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
@@ -4328,7 +4337,7 @@ pub struct PatchApplyUpdatedEvent {
     /// Identifier for the originating `apply_patch` tool call.
     pub call_id: String,
     /// Structured file changes parsed from the model-generated patch input so far.
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
@@ -4350,7 +4359,7 @@ pub struct PatchApplyEndEvent {
     pub success: bool,
     /// The changes that were applied (mirrors PatchApplyBeginEvent::changes).
     #[serde(default)]
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
     /// Completion status for this patch application.
     pub status: PatchApplyStatus,
 }
@@ -6002,7 +6011,7 @@ mod tests {
                 environment_cwd: None,
                 id: "patch-1".into(),
                 changes: [(
-                    PathBuf::from("new.txt"),
+                    "new.txt".into(),
                     FileChange::Add {
                         content: "hello".into(),
                     },
@@ -6023,7 +6032,7 @@ mod tests {
                 assert_eq!(event.call_id, "patch-1");
                 assert_eq!(event.turn_id, "turn-1");
                 assert!(event.auto_approved);
-                assert!(event.changes.contains_key(&PathBuf::from("new.txt")));
+                assert!(event.changes.contains_key("new.txt"));
             }
             _ => panic!("expected PatchApplyBegin event"),
         }
@@ -6130,7 +6139,7 @@ mod tests {
                 environment_cwd: None,
                 id: "patch-1".into(),
                 changes: [(
-                    PathBuf::from("new.txt"),
+                    "new.txt".into(),
                     FileChange::Add {
                         content: "hello".into(),
                     },
@@ -6153,7 +6162,7 @@ mod tests {
                 assert_eq!(event.stdout, "Done!");
                 assert!(event.success);
                 assert_eq!(event.status, PatchApplyStatus::Completed);
-                assert!(event.changes.contains_key(&PathBuf::from("new.txt")));
+                assert!(event.changes.contains_key("new.txt"));
             }
             _ => panic!("expected PatchApplyEnd event"),
         }

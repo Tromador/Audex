@@ -123,6 +123,9 @@ pub struct CreateThreadParams {
     pub selected_capability_roots: Vec<SelectedCapabilityRoot>,
     /// Multi-agent runtime selected when the thread was created.
     pub multi_agent_version: Option<MultiAgentVersion>,
+    /// Whether the owning session uses short environment IDs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_environment_ids: bool,
     /// Persisted thread history contract selected when the thread was created.
     pub history_mode: ThreadHistoryMode,
     /// Exclusive prefix of another paginated rollout inherited by this thread.
@@ -569,9 +572,9 @@ pub struct ListTurnsParams {
 /// Store-owned turn representation used by turn pagination APIs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredTurn {
-    /// Verified projection position captured alongside the returned summary.
+    /// Source rollout and verified completion ordinal captured alongside the returned summary.
     #[serde(skip)]
-    pub metadata_position: Option<i64>,
+    pub metadata_source: Option<(ThreadId, i64)>,
     /// Inclusive turn cursor for listing metadata across turns.
     #[serde(skip)]
     pub cursor: Option<String>,

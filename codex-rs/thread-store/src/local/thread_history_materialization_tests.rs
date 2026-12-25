@@ -257,6 +257,8 @@ async fn split_homes_support_backfill_listing_and_paginated_history() {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 turn_completed("turn-1"),
@@ -353,6 +355,8 @@ async fn paginated_live_append_materializes_turn_items_and_state() {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 turn_completed("turn-1"),
@@ -706,6 +710,8 @@ async fn paginated_realtime_items_materialize_separately_in_rollout_order() {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 RolloutItem::RealtimeItem(RealtimeItem {
@@ -834,6 +840,7 @@ async fn paginated_realtime_items_materialize_separately_in_rollout_order() {
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: ThreadHistoryMode::Legacy,
             history_base: None,
             last_inherited_turn_id: None,
@@ -1003,6 +1010,122 @@ async fn referenced_paginated_rollout_projects_inherited_ordinal_range() {
     .await
     .expect("read child projection ordinal");
     assert_eq!((turn_ordinal, next_ordinal), (5, 8));
+
+    // Reopen the child first. Both its own turn and its inherited turn must be
+    // rebuilt, without truncating the parent at the fork boundary.
+    let _ = items_revision(&store, source_id).await;
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id: source_id,
+            items: vec![
+                turn_started("later"),
+                user_message("later"),
+                turn_completed("later"),
+            ],
+        })
+        .await
+        .unwrap();
+    let turns = |thread_id| ListTurnsParams {
+        thread_id,
+        include_archived: false,
+        cursor: None,
+        page_size: 10,
+        sort_direction: SortDirection::Asc,
+        items_view: StoredTurnItemsView::NotLoaded,
+    };
+    let read = async |store: &LocalThreadStore, thread_id| {
+        let page = store.list_turns(turns(thread_id)).await.unwrap();
+        assert_eq!(page.turns.len(), 2);
+        serde_json::to_value(page.turns).unwrap()
+    };
+    let child = read(&store, child_id).await;
+    let parent = read(&store, source_id).await;
+    store.shutdown_thread(source_id).await.unwrap();
+    pool.close().await;
+    damage_history_index(&store).await;
+
+    let reopened = LocalThreadStore::new(store.config.clone(), store.state_db().await);
+    assert_eq!(read(&reopened, child_id).await, child);
+    let pool = reopened.thread_history_db().await.unwrap();
+    assert_eq!(
+        projection_state(pool, source_id).await.0,
+        source_end_byte_offset
+    );
+    pool.close().await;
+
+    // The fork only needed the prefix. Opening the parent after restart must
+    // still return its later turn without requiring another write.
+    let restarted = LocalThreadStore::new(test_config(home.path()), store.state_db().await);
+    let pool = restarted.thread_history_db().await.unwrap();
+    assert_eq!(projection_state(pool, child_id).await.1, next_ordinal);
+    assert_eq!(read(&restarted, child_id).await, child);
+    assert_eq!(read(&restarted, source_id).await, parent);
+
+    // An incomplete parent must not silently turn into a child-only page.
+    pool.close().await;
+    codex_state::backup_runtime_db_for_fresh_start(&store.config.sqlite.thread_history_db_path())
+        .await
+        .unwrap();
+    let original = fs::read(&source_path).unwrap();
+    let header = original
+        .split_inclusive(|byte| *byte == b'\n')
+        .next()
+        .unwrap();
+    fs::write(&source_path, header).unwrap();
+    let cold = LocalThreadStore::new(test_config(home.path()), store.state_db().await);
+    let err = cold.list_turns(turns(child_id)).await.unwrap_err();
+    assert!(err.to_string().contains("cutoff byte offset"), "{err}");
+    assert_eq!(fs::read(&source_path).unwrap(), header);
+    fs::write(&source_path, original).unwrap();
+    assert_eq!(read(&cold, child_id).await, child);
+}
+
+async fn damage_history_index(store: &LocalThreadStore) {
+    let pool = store.thread_history_db().await.unwrap();
+    let offset: i64 = sqlx::query_scalar(
+        "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name='idx_thread_turns_page'"
+    ).fetch_one(pool).await.unwrap();
+    pool.close().await;
+    let path = store.config.sqlite.thread_history_db_path();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[usize::try_from(offset).unwrap()] = 0;
+    fs::write(&path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn failed_backup_retries_without_replacing_another_stores_repair() {
+    let home = TempDir::new().unwrap();
+    let (store, thread_id) = readable_projection_store(home.path()).await;
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![turn_started("saved"), turn_completed("saved")],
+        })
+        .await
+        .unwrap();
+    let params = ListTurnsParams {
+        thread_id,
+        include_archived: false,
+        cursor: None,
+        page_size: 1,
+        sort_direction: SortDirection::Desc,
+        items_view: StoredTurnItemsView::NotLoaded,
+    };
+    let read = async |s: &LocalThreadStore| {
+        serde_json::to_value(s.list_turns(params.clone()).await.unwrap().turns).unwrap()
+    };
+    let expected = read(&store).await;
+    damage_history_index(&store).await;
+    // Both stores use the cached startup check. Their first queries discover corruption.
+    let delayed = LocalThreadStore::new(store.config.clone(), store.state_db().await);
+    let peer = LocalThreadStore::new(store.config.clone(), store.state_db().await);
+    let backups = home.path().join("db-backups");
+    fs::write(&backups, "block backup").unwrap();
+    assert!(delayed.list_turns(params.clone()).await.is_err());
+    fs::remove_file(&backups).unwrap();
+    assert_eq!(read(&peer).await, expected);
+    assert_eq!(read(&delayed).await, expected);
+    assert_eq!(fs::read_dir(backups).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -1971,7 +2094,7 @@ async fn terminal_turn_does_not_change_after_later_records() {
         })
         .await
         .expect("append terminal turn");
-    let metadata_position = async || {
+    let metadata_source = async || {
         store
             .list_turns_with_sources(
                 ListTurnsParams {
@@ -1988,9 +2111,9 @@ async fn terminal_turn_does_not_change_after_later_records() {
             .await
             .unwrap()
             .turns[0]
-            .metadata_position
+            .metadata_source
     };
-    assert_eq!(metadata_position().await, Some(2));
+    assert_eq!(metadata_source().await, Some((thread_id, 2)));
     // Persist the edit before projecting it, as can happen while the writer is busy.
     let (recorder, _, _) = crate::local::live_writer::live_writer_parts(&store, thread_id)
         .await
@@ -2011,12 +2134,12 @@ async fn terminal_turn_does_not_change_after_later_records() {
         .await
         .expect("append later records");
     recorder.flush().await.expect("flush unprojected history");
-    assert_eq!(metadata_position().await, Some(2));
+    assert_eq!(metadata_source().await, Some((thread_id, 2)));
     store
         .persist_thread(thread_id, PersistContext::Standard)
         .await
         .expect("project later records");
-    assert_eq!(metadata_position().await, None);
+    assert_eq!(metadata_source().await, None);
 
     let pool = codex_state::open_thread_history_db(&codex_state::SqliteConfig::new_for_testing(
         home.path().abs(),
@@ -2857,9 +2980,21 @@ async fn catch_up_preserves_committed_batches_on_reader_or_writer_failure() {
         .execute(&pool)
         .await
         .expect("reject replay of committed rows");
-        super::materialize_to_sqlite(&store, thread_id, rollout_path.as_path())
+        // A cold read must continue the interrupted replay from its durable checkpoint.
+        let _ = items_revision(&store, thread_id).await;
+        let cold = LocalThreadStore::new(test_config(home.path()), store.state_db().await);
+        let page = cold
+            .list_turns(ListTurnsParams {
+                thread_id,
+                include_archived: false,
+                cursor: None,
+                page_size: 1,
+                sort_direction: SortDirection::Desc,
+                items_view: StoredTurnItemsView::NotLoaded,
+            })
             .await
-            .expect("retry uncommitted suffix");
+            .unwrap();
+        assert_eq!(page.turns[0].turn_id, "turn-2049");
         let turn_count =
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM thread_turns WHERE thread_id = ?")
                 .bind(thread_id.to_string())
@@ -3486,6 +3621,7 @@ async fn create_paginated_subagent_thread(
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: ThreadHistoryMode::Paginated,
             history_base,
             last_inherited_turn_id: None,
@@ -3597,6 +3733,8 @@ fn agent_message(id: &str, phase: MessagePhase) -> TurnItem {
         memory_citation: None,
         delivery: None,
         questions: None,
+        content_format: None,
+        rendering: None,
     })
 }
 

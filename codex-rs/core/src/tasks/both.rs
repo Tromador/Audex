@@ -4,11 +4,9 @@
 //! held here until Codex has finished, so neither participant can see the other's answer.
 //! The turn then ends with one record of both outcomes, and a Codex summary if they are long.
 
-use super::RegularTask;
-use super::SessionTask;
-use super::SessionTaskResult;
 use super::external_conversation::CLAUDE_EVIDENCE;
 use super::external_conversation::record_evidence;
+use super::regular;
 use crate::Prompt;
 use crate::client::SamplingOptions;
 use crate::client_common::ResponseEvent;
@@ -20,6 +18,7 @@ use crate::session::RequestEffortUsage;
 use crate::session::TokenUsageContext;
 use crate::session::TurnInput;
 use crate::session::session::Session;
+use crate::session::turn::McpStartupRequirements;
 use crate::session::turn_context::TurnContext;
 use crate::stream_events_utils::last_assistant_message_from_item;
 use codex_async_utils::OrCancelExt;
@@ -68,7 +67,7 @@ pub(super) async fn run(
     cancellation: CancellationToken,
     execution: ExternalConversationExecution,
     question: String,
-) -> SessionTaskResult {
+) -> CodexResult<()> {
     let ExternalConversationExecution {
         attribution,
         ready,
@@ -84,11 +83,13 @@ pub(super) async fn run(
         .send(())
         .map_err(|_| CodexErr::Fatal("External conversation host stopped".into()))?;
 
-    let mut codex = Box::pin(RegularTask::new().run(
-        Arc::clone(&session),
-        Arc::clone(&ctx),
+    let mut requirements = McpStartupRequirements::default();
+    let mut codex = Box::pin(regular::first_attempt(
+        &session,
+        &ctx,
         input,
-        cancellation.child_token(),
+        &mut requirements,
+        &cancellation,
     ));
     let mut codex_result = None;
     let mut claude_result = None;
@@ -144,7 +145,7 @@ pub(super) async fn run(
     if cancellation.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
-    codex_result.map(|_| None)
+    codex_result.map(|_| ())
 }
 
 /// Codex's answer in this turn, if it is the last thing Codex recorded.
@@ -162,8 +163,8 @@ async fn finished_answer(session: &Session, ctx: &TurnContext) -> Option<String>
     last_assistant_message_from_item(item, ctx.mode() == ModeKind::Plan)
 }
 
-async fn codex_reply(ctx: &TurnContext, result: &SessionTaskResult) -> BothReply {
-    let result = match result {
+async fn codex_reply(ctx: &TurnContext, result: &CodexResult<Option<String>>) -> BothReply {
+    let answer = match result {
         Err(error) if super::ends_turn_as_interrupted(error) => {
             return BothReply::Interrupted;
         }
@@ -172,7 +173,7 @@ async fn codex_reply(ctx: &TurnContext, result: &SessionTaskResult) -> BothReply
                 reason: error.to_string(),
             };
         }
-        Ok(output) => output,
+        Ok(answer) => answer,
     };
     // An ordinary turn reports a model failure as an event and then ends normally.
     if let Some(error) = ctx.terminal_error.lock().await.as_ref() {
@@ -180,12 +181,7 @@ async fn codex_reply(ctx: &TurnContext, result: &SessionTaskResult) -> BothReply
             reason: error.message.clone(),
         };
     }
-    reply_from(
-        result
-            .as_ref()
-            .and_then(|output| output.last_agent_message.clone())
-            .unwrap_or_default(),
-    )
+    reply_from(answer.clone().unwrap_or_default())
 }
 
 fn claude_reply(result: Option<Result<String, String>>) -> BothReply {

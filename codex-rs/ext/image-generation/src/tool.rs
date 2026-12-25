@@ -13,12 +13,16 @@ use codex_api::ImageQuality;
 use codex_attachment_store::UploadContent;
 use codex_attachment_store::UploadRequest;
 use codex_attachment_store::UploadResult;
+use codex_config::types::ImageGenerationPromptGuidance;
+use codex_config::types::ImageGenerationSettings;
 use codex_exec_server::CreateDirectoryOptions;
+use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_exec_server::LOCAL_FS;
 use codex_extension_api::ConversationHistory;
 use codex_extension_api::ExtensionMetrics;
 use codex_extension_api::ExtensionTurnItem;
 use codex_extension_api::FunctionCallError;
+use codex_extension_api::LocalEnvironmentName;
 use codex_extension_api::ToolCall;
 use codex_extension_api::ToolEnvironment;
 use codex_extension_api::ToolExecutor;
@@ -54,6 +58,7 @@ use codex_tools::default_namespace_description;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_image::PromptImageMode;
 use codex_utils_image::load_for_prompt_bytes;
+use codex_utils_path_uri::EnvironmentPathUri;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use schemars::JsonSchema;
@@ -67,6 +72,7 @@ use sha2::Sha256;
 use crate::IMAGE_GEN_NAMESPACE;
 use crate::IMAGEGEN_TOOL_NAME;
 use crate::artifact::GeneratedImageFormat;
+use crate::artifact::IMAGE_DISPLAY_HINT;
 use crate::artifact::image_generation_artifact_path;
 use crate::artifact::image_generation_output_hint;
 use crate::backend::CodexImagesBackend;
@@ -77,6 +83,25 @@ const MAX_EXECUTOR_GENERATED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXECUTOR_GENERATED_IMAGE_BASE64_BYTES: usize =
     MAX_EXECUTOR_GENERATED_IMAGE_BYTES.div_ceil(3) * 4;
 const IMAGEGEN_DESCRIPTION: &str = include_str!("../imagegen_description.md");
+const CONTEXTUAL_PROMPT_GUIDANCE: &str = concat!(
+    "ImageGen sees only the prompt and images you send. Preserve the user's request in their own ",
+    "words. If it depends on earlier context, include just enough to make the request ",
+    "self-contained, including what to change or keep. Leave unspecified creative choices to ",
+    "ImageGen."
+);
+const MINIMAL_REWRITE_PROMPT_GUIDANCE: &str = concat!(
+    "ImageGen sees only the prompt and images you send. Start with the user's own words. When ",
+    "the request is already self-contained, keep it close to the original. Add only the context ",
+    "needed to understand the request, including what to change or preserve. Describe the ",
+    "intended effect and leave the visual solution open. Avoid prescribing composition, ",
+    "typography, colors, or other creative details the user hasn't specified."
+);
+const REAL_WORLD_DETAILS_GUIDANCE: &str = concat!(
+    "When the design could introduce real-world details or claims the user hasn't provided, give ",
+    "ImageGen brief, context-specific guidance to avoid inventing them. Use placeholders where ",
+    "missing information would help complete the layout. Leave room for creative copy, fictional ",
+    "details, and other additions that serve the user's intent."
+);
 const IMAGEGEN_GIF_DESCRIPTION: &str = include_str!("../imagegen_gif_description.md");
 
 #[derive(Clone)]
@@ -85,8 +110,10 @@ pub(crate) struct ImageGenerationTool {
     save_root: Option<AbsolutePathBuf>,
     thread_id: String,
     gif_enabled: bool,
+    prompt_guidance: ImageGenerationPromptGuidance,
     exposure: ToolExposure,
     per_environment_context: bool,
+    local_name: Option<Arc<LocalEnvironmentName>>,
     metrics: Option<Arc<dyn ExtensionMetrics>>,
 }
 
@@ -96,18 +123,20 @@ impl ImageGenerationTool {
         backend: CodexImagesBackend,
         save_root: Option<AbsolutePathBuf>,
         thread_id: String,
-        gif_enabled: bool,
+        settings: &ImageGenerationSettings,
         exposure: ToolExposure,
-        per_environment_context: bool,
+        local_name: Option<Arc<LocalEnvironmentName>>,
         metrics: Option<Arc<dyn ExtensionMetrics>>,
     ) -> Self {
         Self {
             backend,
             save_root,
             thread_id,
-            gif_enabled,
+            gif_enabled: settings.gif_enabled,
+            prompt_guidance: settings.prompt_guidance,
             exposure,
-            per_environment_context,
+            per_environment_context: settings.per_environment_context,
+            local_name,
             metrics,
         }
     }
@@ -194,7 +223,12 @@ impl ToolExecutor for ImageGenerationTool {
 
     /// Advertises a rewritten prompt, background choice, and optional edit references.
     fn spec(&self) -> ToolSpec {
-        imagegen_tool_spec(self.gif_enabled, self.per_environment_context)
+        imagegen_tool_spec(
+            self.gif_enabled,
+            self.per_environment_context,
+            self.exposure,
+            self.prompt_guidance,
+        )
     }
 
     // TODO(sayan): Allow choosing an environment for workspace saves.
@@ -359,14 +393,23 @@ impl ImageGenerationTool {
         };
         let result = Arc::<str>::from(data.b64_json);
         // TODO(anp): Support workspace saves when the environment uses foreign paths.
-        let saved_path = save_image_generation_result(
+        let default_environment = call.environments.first().filter(|env| env.is_default);
+        let saved = save_image_generation_result(
             self.save_root.as_ref(),
-            call.environments.first().filter(|env| env.is_default),
+            default_environment,
             &self.thread_id,
             &call.call_id,
             &result,
         )
         .await;
+        let (saved_path, saved_path_uri) =
+            saved.as_ref().map(SavedImage::paths).unwrap_or_default();
+        let output_hint = saved.as_ref().map(|file| {
+            file.output_hint(
+                default_environment.map(|env| env.environment_id.as_str()),
+                self.local_name.as_ref().map(|name| name.0.as_str()),
+            )
+        });
         // The UI item retains its attachment-store reference, while the model-facing output keeps
         // the original image so Core can prepare and upload it separately.
         let encoded = result.trim();
@@ -416,12 +459,9 @@ impl ImageGenerationTool {
             image,
             transparent_background,
             failure: None,
-            saved_path: saved_path
-                .as_ref()
-                .and_then(|path| path.to_str())
-                .map(LegacyAppPathString::from_string),
             saved_path_display: None,
-            saved_path_uri: None,
+            saved_path,
+            saved_path_uri: saved_path_uri.map(Box::new),
             input_images,
             imagegen_request_id,
             generation_id: data.generation_id,
@@ -431,10 +471,6 @@ impl ImageGenerationTool {
         call.turn_item_emitter
             .emit_completed(extension_turn_item(item, legacy_event))
             .await;
-        let output_hint = saved_path.as_ref().and_then(|output_path| {
-            let output_dir = output_path.parent()?;
-            image_generation_output_hint(output_dir.to_str()?, output_path.to_str()?)
-        });
         Ok(Box::new(GeneratedImageOutput {
             result,
             output_hint,
@@ -469,14 +505,50 @@ fn usage_limit_failure(error: &CodexErr) -> Option<ImageGenerationFailure> {
     })
 }
 
+/// Carry the owner from the write itself. A reference image may have been
+/// read somewhere entirely different from the generated artifact.
+struct SavedImage {
+    owner: String,
+    path: AbsolutePathBuf,
+}
+
+impl SavedImage {
+    fn paths(&self) -> (Option<LegacyAppPathString>, Option<EnvironmentPathUri>) {
+        let uri = PathUri::for_file_link(self.path.as_path())
+            .and_then(|path| EnvironmentPathUri::new(self.owner.clone(), path).ok());
+        (
+            self.path.to_str().map(LegacyAppPathString::from_string),
+            uri,
+        )
+    }
+
+    fn output_hint(&self, default_owner: Option<&str>, local_name: Option<&str>) -> String {
+        let hint = match self.path.to_str() {
+            Some(path) if default_owner == Some(&self.owner) => {
+                self.path.parent().and_then(|dir| {
+                    image_generation_output_hint(format_args!(
+                        "{} as {path} by default.",
+                        dir.to_str()?
+                    ))
+                })
+            }
+            Some(path) if self.owner == LOCAL_ENVIRONMENT_ID => local_name.and_then(|name| {
+                image_generation_output_hint(format_args!("{path} on environment {name}."))
+            }),
+            _ => None,
+        };
+        hint.unwrap_or_else(|| IMAGE_DISPLAY_HINT.to_owned())
+    }
+}
+
 async fn save_image_generation_result(
     save_root: Option<&AbsolutePathBuf>,
     environment: Option<&ToolEnvironment<'_>>,
     session_id: &str,
     call_id: &str,
     result: &str,
-) -> Option<AbsolutePathBuf> {
-    let (output_dir, save_result) = match save_root {
+) -> Option<SavedImage> {
+    let (owner, output_dir, save_result) = match save_root {
         Some(save_root) => {
             let path = image_generation_artifact_path(
                 save_root,
@@ -512,7 +584,7 @@ async fn save_image_generation_result(
                 Ok(path)
             }
             .await;
-            (output_dir, save_result)
+            (LOCAL_ENVIRONMENT_ID, output_dir, save_result)
         }
         None => {
             let environment = environment?;
@@ -582,12 +654,15 @@ async fn save_image_generation_result(
                 Ok(path)
             }
             .await;
-            (output_dir, save_result)
+            (environment.environment_id.as_str(), output_dir, save_result)
         }
     };
 
     match save_result {
-        Ok(path) => Some(path),
+        Ok(path) => Some(SavedImage {
+            owner: owner.to_owned(),
+            path,
+        }),
         Err(error) => {
             tracing::warn!(
                 call_id = %call_id,
@@ -800,15 +875,40 @@ async fn load_input_image(
             image_url: Arc::from(image.into_data_url()),
         },
         identity: ImageGenerationInputImage {
+            path_uri: EnvironmentPathUri::new(environment.environment_id.clone(), path_uri.clone())
+                .ok(),
             path: path_uri.into(),
-            path_uri: None,
             sha256,
         },
     })
 }
 
 /// Builds the namespace function schema exposed to the model.
-fn imagegen_tool_spec(gif_enabled: bool, per_environment_context: bool) -> ToolSpec {
+fn imagegen_tool_spec(
+    gif_enabled: bool,
+    per_environment_context: bool,
+    exposure: ToolExposure,
+    prompt_guidance: ImageGenerationPromptGuidance,
+) -> ToolSpec {
+    let mut description = IMAGEGEN_DESCRIPTION.to_string();
+    let guidance = match prompt_guidance {
+        ImageGenerationPromptGuidance::Control => None,
+        ImageGenerationPromptGuidance::Contextual => Some(CONTEXTUAL_PROMPT_GUIDANCE),
+        ImageGenerationPromptGuidance::MinimalRewrite => Some(MINIMAL_REWRITE_PROMPT_GUIDANCE),
+    };
+    if matches!(exposure, ToolExposure::Deferred)
+        && let Some(guidance) = guidance
+    {
+        description.push_str("- ");
+        description.push_str(guidance);
+        description.push_str("\n\n");
+        description.push_str(REAL_WORLD_DETAILS_GUIDANCE);
+        description.push('\n');
+    }
+    if gif_enabled {
+        description.push('\n');
+        description.push_str(IMAGEGEN_GIF_DESCRIPTION);
+    }
     let generator = SchemaSettings::draft2019_09()
         .with(|settings| settings.inline_subschemas = true)
         .into_generator();
@@ -836,11 +936,7 @@ fn imagegen_tool_spec(gif_enabled: bool, per_environment_context: bool) -> ToolS
         description: default_namespace_description(IMAGE_GEN_NAMESPACE),
         tools: vec![ResponsesApiNamespaceTool::Function(ResponsesApiTool {
             name: IMAGEGEN_TOOL_NAME.to_string(),
-            description: if gif_enabled {
-                format!("{IMAGEGEN_DESCRIPTION}\n{IMAGEGEN_GIF_DESCRIPTION}")
-            } else {
-                IMAGEGEN_DESCRIPTION.to_string()
-            },
+            description,
             strict: false,
             parameters: parse_tool_input_schema(&Value::Object(input_schema))
                 .unwrap_or_else(|err| panic!("imagegen input schema should parse: {err}")),

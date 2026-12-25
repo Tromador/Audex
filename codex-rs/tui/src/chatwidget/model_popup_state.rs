@@ -48,17 +48,23 @@ impl ChatWidget {
 
     pub(crate) fn model_picker_unavailable(&self) -> Option<String> {
         match self.model_catalog.provider_write.try_lock() {
-            Ok(changed) => changed.then(|| "The model list may be out of date. Restart the app server and TUI to refresh /model.".into()),
-            Err(_) => Some("Saving the default provider. Try /model after the save finishes.".into()),
+            Ok(change) => change
+                .blocks_models(self.model_catalog.provider())
+                .then(|| crate::app::provider::MODEL_LIST_RESTART_HINT.into()),
+            Err(_) => {
+                Some("Saving the default provider. Try /model after the save finishes.".into())
+            }
         }
     }
 
     pub(super) fn scope_model_picker_event(&self) -> impl Fn(AppEvent) -> AppEvent + use<> {
         let backend = self.model_catalog.backend;
+        let provider_revision = self.model_catalog.provider_revision();
         let thread_id = self.thread_id;
         move |event| match backend {
             Some(backend) => AppEvent::ScopedModelPicker {
                 backend,
+                provider_revision,
                 thread_id,
                 event: Box::new(event),
             },
@@ -99,14 +105,20 @@ impl ChatWidget {
             self.config.model_provider_id = provider.to_owned();
         }
         self.sync_usage_command_enabled();
+        self.select_thread_catalog();
+    }
+
+    fn select_thread_catalog(&mut self) {
         if self.thread_params_mode == crate::ThreadParamsMode::Cloud
             || self.model_catalog.provider().is_none()
-            || self.model_catalog.provider() == Some(provider)
+            || (self.model_catalog.provider() == Some(self.config.model_provider_id.as_str())
+                && self.model_catalog.snapshot_is_current())
         {
             return;
         }
         self.dismiss_stale_model_picker();
-        Arc::make_mut(&mut self.model_catalog).select_provider(provider.to_owned());
+        Arc::make_mut(&mut self.model_catalog)
+            .select_provider(self.config.model_provider_id.clone());
         // API-key access metadata is scoped to the thread and working directory.
         if self.model_catalog.models().is_empty() || self.daybreak_uses_api_key_auth() {
             self.refresh_account_scoped_models();
@@ -116,14 +128,27 @@ impl ChatWidget {
     }
 
     pub(crate) fn refresh_retained_model_catalog(&mut self, catalog: Arc<ModelCatalog>) {
-        if Arc::ptr_eq(&self.model_catalog, &catalog) {
-            return;
+        let was_paused = self.paused_daybreak_model().is_some();
+        // Cloud and older servers have a single unscoped catalog. Adopt its latest
+        // snapshot here because select_thread_catalog only handles named providers.
+        if self.model_catalog.provider() == catalog.provider()
+            || !self.model_catalog.shares_cache(&catalog)
+        {
+            self.model_catalog = catalog;
         }
-        self.model_catalog = catalog;
+        self.select_thread_catalog();
         self.set_daybreak_enabled(self.daybreak_enabled);
-        self.queue_unavailable_daybreak_disable(self.current_model());
+        self.notify_daybreak_change(was_paused);
         self.refresh_effective_service_tier();
         self.refresh_model_dependent_surfaces();
+    }
+
+    pub(crate) fn cancel_provider_model_requests(&mut self, id: &str) {
+        if self.model_catalog.affected_by_provider_edit(id) {
+            self.finish_daybreak_refresh();
+            self.dismiss_stale_model_picker();
+            self.sync_model_commands();
+        }
     }
 
     pub(crate) fn clear_account_models(&mut self, except_provider: Option<&str>) {
@@ -212,9 +237,14 @@ impl ChatWidget {
         {
             return false;
         }
-        Arc::make_mut(&mut self.model_catalog).set_models(presets);
+        let was_paused = self.paused_daybreak_model().is_some();
+        if self.daybreak_uses_api_key_auth() {
+            Arc::make_mut(&mut self.model_catalog).set_scoped_models(presets);
+        } else {
+            Arc::make_mut(&mut self.model_catalog).set_models(presets);
+        }
         self.set_daybreak_enabled(self.daybreak_enabled);
-        self.queue_unavailable_daybreak_disable(self.current_model());
+        self.notify_daybreak_change(was_paused);
         self.refresh_effective_service_tier();
         self.refresh_model_dependent_surfaces();
         true

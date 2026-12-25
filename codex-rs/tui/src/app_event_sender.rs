@@ -39,7 +39,12 @@ pub(crate) struct AppEventSender {
     channel: Arc<Mutex<UnboundedSender<AppEvent>>>,
     pub(crate) system_sleep: crate::system_sleep::SystemSleepSender,
     pub(crate) pasted_images: Arc<crate::clipboard_paste::PastedImages>,
+    pub(crate) background_resumes: Arc<crate::app_server_session::ResumeLocks<bool>>,
+    pub(crate) supports_model_provider_selector: bool,
+    pub(crate) ambiguous_width: crate::width::AmbiguousWidth,
     pub(crate) voice_only: Arc<AtomicBool>,
+    /// A hint for task tools created before Cloud discovery. The app still authorizes each read.
+    pub(crate) cloud_task_routing: Arc<AtomicBool>,
     pub(crate) backend_id: Option<crate::backend_id::BackendId>,
     generation: Option<uuid::Uuid>,
     view_routing: ViewRouting,
@@ -73,12 +78,21 @@ impl AppEventSender {
             system_sleep: crate::system_sleep::SystemSleepSender::new(app_event_tx.clone()),
             channel: Arc::new(Mutex::new(app_event_tx)),
             voice_only: Arc::default(),
+            cloud_task_routing: Arc::default(),
             pasted_images: Arc::default(),
+            background_resumes: Arc::default(),
+            supports_model_provider_selector: false,
+            ambiguous_width: crate::width::AmbiguousWidth::Narrow,
             backend_id: None,
             generation: None,
             view_routing: ViewRouting::Direct,
             view: ThreadViewId::default(),
         }
+    }
+
+    pub(crate) fn with_ambiguous_width(mut self, width: crate::width::AmbiguousWidth) -> Self {
+        self.ambiguous_width = width;
+        self
     }
 
     pub(crate) fn channel(&self) -> UnboundedSender<AppEvent> {
@@ -110,8 +124,9 @@ impl AppEventSender {
                 AppEvent::BackendCompletion { event, .. } => event.as_ref(),
                 event => event,
             };
-            if let AppEvent::ThreadViewEvent { view_id, .. } = inner
-                && views.iter().any(|sender| sender.view_id() == view_id)
+            if matches!(inner, AppEvent::ConfigToggleSaved(_))
+                || matches!(inner, AppEvent::ThreadViewEvent { view_id, .. }
+                    if views.iter().any(|sender| sender.view_id() == view_id))
             {
                 let _ = new.send(event);
             }
@@ -164,8 +179,12 @@ impl AppEventSender {
         Self {
             channel: Arc::new(Mutex::new(app_event_tx)),
             voice_only: Arc::default(),
+            cloud_task_routing: self.cloud_task_routing.clone(),
             system_sleep: self.system_sleep.clone(),
             pasted_images: self.pasted_images.clone(),
+            background_resumes: Arc::clone(&self.background_resumes),
+            supports_model_provider_selector: self.supports_model_provider_selector,
+            ambiguous_width: self.ambiguous_width,
             backend_id: None,
             generation: None,
             view_routing: self.view_routing,

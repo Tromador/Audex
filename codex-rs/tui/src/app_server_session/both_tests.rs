@@ -25,6 +25,7 @@ async fn one_request_carries_the_question_for_both_reviewers_only_when_idle() {
         "user",
         CloudSubmissionIntent::UseKnownTurn,
         "message".into(),
+        /*selected_cloud_threads*/ Vec::new(),
         input.clone(),
         std::path::PathBuf::from("/"),
         AskForApproval::Never,

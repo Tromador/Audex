@@ -716,6 +716,7 @@ mod tests {
                 resources_dir: None,
                 path_dir: Some(path_dir.clone()),
             }),
+            executable_stamp: None,
         };
 
         Ok(PackagePathTestFixture {

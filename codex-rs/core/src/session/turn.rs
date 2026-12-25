@@ -91,6 +91,7 @@ use codex_analytics::build_track_events_context;
 use codex_async_utils::OrCancelExt;
 use codex_connectors::AppToolPolicyEvaluator;
 use codex_core_plugins::RecommendedPluginCandidatesInput;
+use codex_extension_api::AgentMessageRenderer;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::SessionIsolation;
 use codex_extension_api::TurnInputContext;
@@ -168,7 +169,6 @@ use tracing::instrument;
 use tracing::trace;
 use tracing::trace_span;
 use tracing::warn;
-use uuid::Uuid;
 
 const POST_SAMPLING_TOKEN_ESTIMATE_TARGET: &str = "codex_core::post_sampling_token_estimate";
 
@@ -205,8 +205,8 @@ async fn preserve_initial_input_during<T>(
         let active = sess.active_turn.lock().await;
         active
             .as_ref()
-            .and_then(ActiveTurn::task)
-            .filter(|task| Arc::ptr_eq(&task.turn_context, turn_context))
+            .and_then(ActiveTurn::running)
+            .filter(|running| Arc::ptr_eq(&running.turn_context, turn_context))
             .ok_or_else(|| CodexErr::new(CodexErrorDetails::TurnAborted))?;
         Ok::<_, CodexErr>(active)
     };
@@ -261,6 +261,23 @@ async fn admit_guardian_input(
     let world_state = sess.record_step_context(step, /*with_input*/ false).await?;
     Box::pin(input.finalize(sess, step, HistoryTruncation::Allow)).await?;
     Ok(Some(world_state))
+}
+
+/// When a prepared step can replace the one used by Interrupt hooks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StepSelection {
+    Immediate,
+    AfterInputHooks,
+    AfterSteerCheck,
+}
+
+impl StepSelection {
+    fn is_speculative(self) -> bool {
+        match self {
+            Self::Immediate => false,
+            Self::AfterInputHooks | Self::AfterSteerCheck => true,
+        }
+    }
 }
 
 /// Takes initial turn input and runs a loop where, at each sampling request,
@@ -356,6 +373,14 @@ pub(crate) async fn run_turn(
         .await;
         if crate::tasks::ends_turn_as_interrupted(&err) {
             return Err(err);
+        }
+        // A retry on this reviewer would compact the same history before admitting the evidence.
+        let attachments = &sess.services.thread_extension_data;
+        if attachments
+            .get::<crate::guardian::PendingReviewContext>()
+            .is_some()
+        {
+            attachments.insert(crate::guardian::ExhaustedReviewBudget::Compacting);
         }
         if matches!(err.details(), CodexErrorDetails::ToolCollision(_)) {
             return Err(err);
@@ -500,22 +525,16 @@ pub(crate) async fn run_turn(
         turn_context.session_telemetry.user_prompt(&user_input);
     }
 
-    // Neither extension setup nor diff path discovery should delay recording accepted input.
-    let (extensions, display_roots) = tokio::join!(
-        build_skills_and_plugins(
-            &sess,
-            first_step_context.as_ref(),
-            &user_input,
-            &mentioned_plugins,
-            &cancellation_token,
-        ),
-        cancellation_token
-            .run_until_cancelled(turn_diff_display_roots(first_step_context.as_ref())),
-    );
+    let extensions = build_skills_and_plugins(
+        &sess,
+        first_step_context.as_ref(),
+        &user_input,
+        &mentioned_plugins,
+        &cancellation_token,
+    )
+    .await;
     drop(user_input);
-    let (Some((injection_items, explicitly_enabled_connectors)), Some(display_roots)) =
-        (extensions, display_roots)
-    else {
+    let Some((injection_items, explicitly_enabled_connectors)) = extensions else {
         return Ok(None);
     };
 
@@ -592,7 +611,7 @@ pub(crate) async fn run_turn(
     turn_diff_tracker
         .lock()
         .await
-        .update_environment_display_roots(display_roots);
+        .update_environment_count(first_step_context.environments.turn_environments().count());
 
     // `ModelClientSession` is turn-scoped and caches WebSocket + sticky routing state, so we reuse
     // one instance across retries within this turn.
@@ -608,18 +627,19 @@ pub(crate) async fn run_turn(
         // Note that pending_input would be something like a message the user
         // submitted through the UI while the model was running. Though the UI
         // may support this, the model might not.
-        let pending_input = if can_drain_pending_input
+        let can_take_input = can_drain_pending_input
             && sess
                 .work_budget()
-                .can_receive_turn_input(sess.thread_id(), &turn_context.sub_id)
-        {
+                .can_receive_turn_input(sess.thread_id(), &turn_context.sub_id);
+        let pending_input = if can_take_input {
             sess.take_for_sampling(&turn_context).await?
         } else {
             Vec::new()
         };
 
-        // New and overlapping review requests both arrive as pending mail.
-        let mail_step = if !pending_input.is_empty()
+        // A tool continuation may have unread subscribed posts even without review mail.
+        // A compaction retry keeps its original inputs and leaves new posts unread.
+        let mut input_step = if !guardian_budget_compacted
             && crate::guardian::is_basic_session_source(&turn_context.session_source)
             && let Some(review) = GuardianInput::mail(&sess, &pending_input)
         {
@@ -651,58 +671,31 @@ pub(crate) async fn run_turn(
         } else {
             None
         };
-        if run_hooks_and_record_input_entries(
-            &sess,
-            &turn_context,
-            &turn_context.capture_current_model_info(),
-            /*initial_input*/ None,
-            &pending_input,
-            Recording::Live(PersistContext::SteeredUserInput),
-        )
-        .await?
-        .blocked
+        let selection = if input_step.is_some() {
+            // Guardian already selected the step to admit its input.
+            StepSelection::Immediate
+        } else if pending_input
+            .iter()
+            .any(|entry| entry.additional_context.is_some())
         {
-            break;
-        }
-
-        // Record drained mail before returning an error so its waiters receive the turn failure.
-        let mail_step = mail_step.transpose()?;
-
-        // A continuation can sample without any input to carry instructions.
-        sess.record_submission_context(
-            &turn_context,
-            &turn_context.capture_current_model_info(),
-            /*section*/ None,
-        )
-        .await;
-        turn_context
-            .extension_data
-            .get_or_init(|| RecordedTurnInput);
-        if turn_context.config.multi_agent_v2.disable_native_tools {
-            turn_context.extension_data.remove::<PendingInputInFlight>();
-        }
-        let window_id = sess.current_window_id().await;
-        super::rollout_budget::maybe_record_reminder(
-            sess.as_ref(),
-            turn_context.as_ref(),
-            &window_id,
-        )
-        .await;
-
-        // Capture once so context, advertised tools, and tool calls share one request view.
-        let step_context = match (mail_step, next_step_context.take()) {
-            (Some(step), _) => step,
-            (None, Some(step)) if pending_input.is_empty() => step,
-            (None, None) if pending_input.is_empty() => {
-                sess.capture_step_context_with_required_mcp_servers(
-                    Arc::clone(&turn_context),
-                    &cancellation_token,
-                    required_servers,
-                    required_plugins,
-                )
-                .await?
-            }
-            (None, _) => {
+            // Keep settings stable across UserPromptSubmit, which can reject the input.
+            StepSelection::AfterInputHooks
+        } else if next_step_context.is_none()
+            && can_take_input
+            && pending_input.is_empty()
+            && turn_context
+                .config
+                .features
+                .enabled(Feature::InstantInterrupt)
+        {
+            // Only retry an empty drain on a continuation. Even a context-only
+            // opener must send its prompt before a late steer can end the turn.
+            StepSelection::AfterSteerCheck
+        } else {
+            StepSelection::Immediate
+        };
+        let mut capture_step = async || {
+            if !pending_input.is_empty() {
                 let pending_user_input =
                     input_for_extensions(pending_input.iter().map(|entry| &entry.input));
                 if allow_plugin_mentions {
@@ -720,15 +713,89 @@ pub(crate) async fn run_turn(
                 required_servers.extend(pending_required_servers);
                 required_servers.sort_unstable();
                 required_servers.dedup();
-                sess.capture_step_context_with_required_mcp_servers(
-                    Arc::clone(&turn_context),
-                    &cancellation_token,
-                    required_servers,
-                    required_plugins,
-                )
-                .await?
             }
+            if selection.is_speculative() {
+                return sess
+                    .capture_speculative_step_context_with_required_mcp_servers(
+                        Arc::clone(&turn_context),
+                        &cancellation_token,
+                        required_servers,
+                        required_plugins,
+                    )
+                    .await;
+            }
+            sess.capture_step_context_with_required_mcp_servers(
+                Arc::clone(&turn_context),
+                &cancellation_token,
+                required_servers,
+                required_plugins,
+            )
+            .await
         };
+        if selection == StepSelection::AfterInputHooks {
+            input_step = Some(capture_step().await);
+        }
+        let input_model = match &input_step {
+            Some(Ok(step)) => Arc::clone(&step.settings.model_info),
+            _ => turn_context.capture_current_model_info(),
+        };
+        if run_hooks_and_record_input_entries(
+            &sess,
+            &turn_context,
+            &input_model,
+            /*initial_input*/ None,
+            &pending_input,
+            Recording::Live(PersistContext::SteeredUserInput),
+        )
+        .await?
+        .blocked
+        {
+            break;
+        }
+
+        // Record drained mail before returning an error so its waiters receive the turn failure.
+        let input_step = input_step.transpose()?;
+
+        // A continuation can sample without any input to carry instructions.
+        sess.record_submission_context(
+            &turn_context,
+            &turn_context.capture_current_model_info(),
+            /*input*/ None,
+        )
+        .await;
+        turn_context
+            .extension_data
+            .get_or_init(|| RecordedTurnInput);
+        if turn_context.config.multi_agent_v2.disable_native_tools {
+            turn_context.extension_data.remove::<PendingInputInFlight>();
+        }
+        let window_id = sess.current_window_id().await;
+        super::rollout_budget::maybe_record_reminder(
+            sess.as_ref(),
+            turn_context.as_ref(),
+            &window_id,
+        )
+        .await;
+
+        // Capture once so context, advertised tools, and tool calls share one request view.
+        let step_context = match (input_step, next_step_context.take()) {
+            (Some(step), _) => step,
+            (None, Some(step)) if pending_input.is_empty() => step,
+            (None, _) => capture_step().await?,
+        };
+        let input_watch = if let Some(preempt) = &step_context.preempt {
+            let watch = sess.watch_user_input(&turn_context, preempt.clone()).await;
+            if selection == StepSelection::AfterSteerCheck && preempt.is_cancelled() {
+                // Pick up the steer before opening a request we'd immediately interrupt.
+                continue;
+            }
+            watch
+        } else {
+            None
+        };
+        if selection.is_speculative() {
+            sess.set_last_known_step_context(&step_context).await;
+        }
         // A decision can arrive while the model is writing a text-only reply.
         let prompt_pending_before_sampling = turn_context
             .retained_prompts
@@ -767,7 +834,6 @@ pub(crate) async fn run_turn(
             let Some((mut output, notifications)) = run_sampling_request(
                 Arc::clone(&sess),
                 Arc::clone(&step_context),
-                Arc::clone(&turn_context.extension_data),
                 Arc::clone(&turn_diff_tracker),
                 &mut client_session,
                 sampling_request_input,
@@ -792,6 +858,7 @@ pub(crate) async fn run_turn(
             Ok(Some((output, notifications, next)))
         }
         .await;
+        drop(input_watch);
         match sampling_request_result {
             Ok(None) => return Ok(None),
             Ok(Some((sampling_request_output, notify_messages, next))) => {
@@ -1298,7 +1365,10 @@ impl TurnCompletionHooks {
 }
 
 #[instrument(level = "trace", skip_all)]
-async fn turn_diff_display_roots(step_context: &StepContext) -> Vec<(String, PathUri)> {
+pub(crate) async fn turn_diff_display_roots(
+    step_context: &StepContext,
+    target_id: &str,
+) -> Vec<(String, PathUri)> {
     // Guardian must not wait for remote Git discovery just to display diff paths.
     if crate::guardian::is_basic_session_source(&step_context.turn.session_source)
         || step_context
@@ -1320,7 +1390,7 @@ async fn turn_diff_display_roots(step_context: &StepContext) -> Vec<(String, Pat
     }
 
     let mut display_roots = Vec::new();
-    for turn_environment in step_context.environments.turn_environments() {
+    if let Ok(turn_environment) = step_context.environments.resolve_env(Some(target_id)) {
         let cwd = turn_environment.cwd();
         // A turn cwd is expected to be a directory. If it is a file, the failed `<cwd>/.git` probe
         // is ignored and ancestor search continues from its parent.
@@ -1851,7 +1921,10 @@ async fn maybe_run_previous_model_inline_compact(
         let Some(new_context_window) = turn_context.model_context_window() else {
             return Ok(false);
         };
-        let active_context_tokens = sess.get_total_token_usage().await;
+        let active_context_tokens =
+            super::context_window::context_window_token_status(sess, turn_context)
+                .await
+                .active_context_tokens;
         let previous_model_limit_reached =
             match turn_context.config.model_auto_compact_token_limit_scope {
                 AutoCompactTokenLimitScope::Total => {
@@ -2112,7 +2185,6 @@ impl SamplingInput {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(deprecated)]
 #[instrument(level = "trace",
     skip_all,
@@ -2125,7 +2197,6 @@ impl SamplingInput {
 async fn run_sampling_request(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
-    turn_store: Arc<codex_extension_api::ExtensionData>,
     turn_diff_tracker: SharedTurnDiffTracker,
     client_session: &mut ModelClientSession,
     input: SamplingInput,
@@ -2134,11 +2205,6 @@ async fn run_sampling_request(
 ) -> CodexResult<Option<(SamplingRequestResult, Vec<String>)>> {
     let turn_context = Arc::clone(&step_context.turn);
     let preempt = step_context.preempt.clone().unwrap_or_default();
-    let _input_watch = if let Some(preempt) = &step_context.preempt {
-        sess.watch_user_input(&turn_context, preempt.clone()).await
-    } else {
-        None
-    };
 
     let mut tool_runtime = ToolCallRuntime::new(
         Arc::clone(&sess),
@@ -2164,6 +2230,7 @@ async fn run_sampling_request(
     let mut sampling_request = SamplingRequest::new(SamplingKind::Sampling);
     let lineage = &turn_context.turn_metadata_state.sampling;
     let mut previous = None;
+    let renderer = step_context.extension_data.get::<AgentMessageRenderer>();
     loop {
         // Running code-mode cells can request review while this response is in flight.
         // Keep the latest received ID until response.created replaces it.
@@ -2185,6 +2252,9 @@ async fn run_sampling_request(
                 || !crate::compact_audio::has_audio(&prompt)
             {
                 break (prompt, false);
+            }
+            if !crate::compact_audio::proactive_trimming_enabled(&turn_context) {
+                break (prompt, true);
             }
             let Some(plan) = crate::compact_audio::AudioTrim::plan(
                 &input.history,
@@ -2243,6 +2313,7 @@ async fn run_sampling_request(
             native_realtime_origin,
             worker_self_stop: (turn_context.multi_agent_version == MultiAgentVersion::V3)
                 .then(Arc::default),
+            renderer: renderer.clone(),
             ..step_context.as_ref().clone()
         });
         tool_runtime.step_context = Arc::clone(&sampling_step_context);
@@ -2298,7 +2369,6 @@ async fn run_sampling_request(
             tool_runtime.clone(),
             Arc::clone(&sess),
             sampling_step_context,
-            Arc::clone(&turn_store),
             client_session,
             &responses_metadata,
             reports,
@@ -2606,13 +2676,16 @@ struct PlanModeStreamState {
 }
 
 impl PlanModeStreamState {
-    fn new(unfinished_plan_id: Option<String>) -> Self {
+    fn new(
+        ids: &codex_thread_context_ids::ThreadContextIds,
+        unfinished_plan_id: Option<String>,
+    ) -> Self {
         Self {
             pending_agent_message_items: HashMap::new(),
             started_agent_message_items: HashSet::new(),
             leading_whitespace_by_item: HashMap::new(),
             plan_item_state: ProposedPlanItemState {
-                item_id: unfinished_plan_id.unwrap_or_else(|| Uuid::now_v7().to_string()),
+                item_id: unfinished_plan_id.unwrap_or_else(|| ids.next_turn_item_id().to_string()),
                 started: false,
                 completed: false,
             },
@@ -2743,16 +2816,6 @@ async fn maybe_emit_pending_agent_message_start(
     }
 }
 
-/// Agent messages are text-only today; concatenate all text entries.
-pub(crate) fn agent_message_text(item: &codex_protocol::items::AgentMessageItem) -> String {
-    item.content
-        .iter()
-        .map(|entry| match entry {
-            codex_protocol::items::AgentMessageContent::Text { text } => text.as_str(),
-        })
-        .collect()
-}
-
 #[derive(Debug, PartialEq)]
 pub(super) enum RealtimeEventText {
     Handoff(String, Option<MessagePhase>),
@@ -2781,7 +2844,7 @@ pub(super) fn realtime_text_for_event(msg: &EventMsg) -> Option<RealtimeEventTex
         )),
         EventMsg::ItemCompleted(event) => match &event.item {
             TurnItem::AgentMessage(item) => Some(RealtimeEventText::Handoff(
-                agent_message_text(item),
+                item.source_text(),
                 item.phase.clone(),
             )),
             TurnItem::Reasoning(item) => item
@@ -2899,11 +2962,12 @@ pub(super) fn realtime_text_for_event(msg: &EventMsg) -> Option<RealtimeEventTex
 /// TurnItem::Plan.
 async fn handle_plan_segments(
     sess: &Session,
-    turn_context: &TurnContext,
+    step_context: &StepContext,
     state: &mut PlanModeStreamState,
     item_id: &str,
     segments: Vec<ProposedPlanSegment>,
 ) {
+    let turn_context = &step_context.turn;
     for segment in segments {
         match segment {
             ProposedPlanSegment::Normal(delta) => {
@@ -2935,6 +2999,7 @@ async fn handle_plan_segments(
                     turn_id: turn_context.sub_id.clone(),
                     item_id: item_id.to_string(),
                     delta,
+                    content_format: step_context.message_renderer_format(),
                 };
                 sess.send_event(turn_context, EventMsg::AgentMessageContentDelta(event))
                     .await;
@@ -2962,11 +3027,12 @@ async fn handle_plan_segments(
 
 async fn emit_streamed_assistant_text_delta(
     sess: &Session,
-    turn_context: &TurnContext,
+    step_context: &StepContext,
     plan_mode_state: Option<&mut PlanModeStreamState>,
     item_id: &str,
     parsed: ParsedAssistantTextDelta,
 ) {
+    let turn_context = &step_context.turn;
     if parsed.is_empty() {
         return;
     }
@@ -2977,7 +3043,7 @@ async fn emit_streamed_assistant_text_delta(
     }
     if let Some(state) = plan_mode_state {
         if !parsed.plan_segments.is_empty() {
-            handle_plan_segments(sess, turn_context, state, item_id, parsed.plan_segments).await;
+            handle_plan_segments(sess, step_context, state, item_id, parsed.plan_segments).await;
         }
         return;
     }
@@ -2989,6 +3055,7 @@ async fn emit_streamed_assistant_text_delta(
         turn_id: turn_context.sub_id.clone(),
         item_id: item_id.to_string(),
         delta: parsed.visible_text,
+        content_format: step_context.message_renderer_format(),
     };
     sess.send_event(turn_context, EventMsg::AgentMessageContentDelta(event))
         .await;
@@ -2998,27 +3065,27 @@ async fn emit_streamed_assistant_text_delta(
 #[instrument(level = "trace", skip_all)]
 async fn flush_assistant_text_segments_for_item(
     sess: &Session,
-    turn_context: &TurnContext,
+    step_context: &StepContext,
     plan_mode_state: Option<&mut PlanModeStreamState>,
     parsers: &mut AssistantMessageStreamParsers,
     item_id: &str,
 ) {
     let parsed = parsers.finish_item(item_id);
-    emit_streamed_assistant_text_delta(sess, turn_context, plan_mode_state, item_id, parsed).await;
+    emit_streamed_assistant_text_delta(sess, step_context, plan_mode_state, item_id, parsed).await;
 }
 
 /// Flush any remaining buffered assistant text parser state at response completion.
 #[instrument(level = "trace", skip_all)]
 async fn flush_assistant_text_segments_all(
     sess: &Session,
-    turn_context: &TurnContext,
+    step_context: &StepContext,
     mut plan_mode_state: Option<&mut PlanModeStreamState>,
     parsers: &mut AssistantMessageStreamParsers,
 ) {
     for (item_id, parsed) in parsers.drain_finished() {
         emit_streamed_assistant_text_delta(
             sess,
-            turn_context,
+            step_context,
             plan_mode_state.as_deref_mut(),
             &item_id,
             parsed,
@@ -3059,13 +3126,14 @@ async fn maybe_complete_plan_item_from_message(
 /// Emit a completed agent message in plan mode, respecting deferred starts.
 async fn emit_agent_message_in_plan_mode(
     sess: &Session,
-    turn_context: &TurnContext,
+    step_context: &StepContext,
     agent_message: codex_protocol::items::AgentMessageItem,
     content_token_count: Option<u64>,
     state: &mut PlanModeStreamState,
 ) {
+    let turn_context = &step_context.turn;
     let agent_message_id = agent_message.id.clone();
-    let text = agent_message_text(&agent_message);
+    let text = agent_message.source_text();
     if text.trim().is_empty() {
         state.pending_agent_message_items.remove(&agent_message_id);
         state.started_agent_message_items.remove(&agent_message_id);
@@ -3091,6 +3159,8 @@ async fn emit_agent_message_in_plan_mode(
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    content_format: agent_message.content_format,
+                    rendering: None,
                 })
             });
         sess.emit_turn_item_started(turn_context, &start_item).await;
@@ -3104,6 +3174,7 @@ async fn emit_agent_message_in_plan_mode(
         TurnItem::AgentMessage(agent_message),
         content_token_count,
         /*user_input_extension_data*/ None,
+        step_context.message_renderer(),
     )
     .await;
     state.started_agent_message_items.remove(&agent_message_id);
@@ -3112,17 +3183,18 @@ async fn emit_agent_message_in_plan_mode(
 /// Emit completion for a plan-mode turn item, handling agent messages specially.
 async fn emit_turn_item_in_plan_mode(
     sess: &Session,
-    turn_context: &TurnContext,
+    step_context: &StepContext,
     turn_item: TurnItem,
     content_token_count: Option<u64>,
     previously_active_item: Option<&TurnItem>,
     state: &mut PlanModeStreamState,
 ) {
+    let turn_context = &step_context.turn;
     match turn_item {
         TurnItem::AgentMessage(agent_message) => {
             emit_agent_message_in_plan_mode(
                 sess,
-                turn_context,
+                step_context,
                 agent_message,
                 content_token_count,
                 state,
@@ -3139,11 +3211,9 @@ async fn emit_turn_item_in_plan_mode(
 }
 
 /// Handle a completed assistant response item in plan mode, returning true if handled.
-#[allow(clippy::too_many_arguments)]
 async fn handle_assistant_item_done_in_plan_mode(
     sess: &Session,
     step_context: &StepContext,
-    turn_store: &codex_extension_api::ExtensionData,
     item: &ResponseItem,
     state: &mut PlanModeStreamState,
     previously_active_item: Option<&TurnItem>,
@@ -3157,14 +3227,8 @@ async fn handle_assistant_item_done_in_plan_mode(
         maybe_complete_plan_item_from_message(sess, turn_context, state, item).await;
 
         let mut finalized_facts = None;
-        if let Some(mut finalized_turn_item) = finalize_non_tool_response_item(
-            sess,
-            &step_context.environments,
-            TurnItemContributorPolicy::Run(turn_store),
-            item,
-            /*plan_mode*/ true,
-        )
-        .await
+        if let Some(mut finalized_turn_item) =
+            finalize_non_tool_response_item(sess, item, step_context).await
         {
             crate::stream_events_utils::apply_answer_moderation(
                 &mut finalized_turn_item.turn_item,
@@ -3176,7 +3240,7 @@ async fn handle_assistant_item_done_in_plan_mode(
                 .remember_sampled_assistant_item(&finalized_turn_item.turn_item);
             emit_turn_item_in_plan_mode(
                 sess,
-                turn_context,
+                step_context,
                 finalized_turn_item.turn_item,
                 finalized_turn_item.content_token_count,
                 previously_active_item,
@@ -3243,7 +3307,6 @@ async fn try_run_sampling_request(
     tool_runtime: ToolCallRuntime,
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
-    turn_store: Arc<codex_extension_api::ExtensionData>,
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     reports: Vec<u64>,
@@ -3401,7 +3464,7 @@ async fn try_run_sampling_request(
         .track_sampled_text(&cancellation_token);
     let mut assistant_message_stream_parsers = AssistantMessageStreamParsers::new(plan_mode);
     let mut plan_mode_state =
-        plan_mode.then(|| PlanModeStreamState::new(unfinished_plan_id.clone()));
+        plan_mode.then(|| PlanModeStreamState::new(&sess.context_ids, unfinished_plan_id.clone()));
     let defer_streamed_turn_items_for_contributors =
         !sess.services.extensions.turn_item_contributors().is_empty();
     let receiving_span = trace_span!("receiving_stream");
@@ -3632,7 +3695,7 @@ async fn try_run_sampling_request(
                     let item_id = previous.id();
                     flush_assistant_text_segments_for_item(
                         &sess,
-                        &turn_context,
+                        &step_context,
                         plan_mode_state.as_mut(),
                         &mut assistant_message_stream_parsers,
                         &item_id,
@@ -3643,7 +3706,6 @@ async fn try_run_sampling_request(
                     && handle_assistant_item_done_in_plan_mode(
                         &sess,
                         &step_context,
-                        turn_store.as_ref(),
                         &item,
                         state,
                         previously_streamed_item.as_ref(),
@@ -3676,7 +3738,6 @@ async fn try_run_sampling_request(
                 let mut ctx = HandleOutputCtx {
                     sess: sess.clone(),
                     step_context: Arc::clone(&step_context),
-                    turn_store: Arc::clone(&turn_store),
                     tool_runtime,
                     cancellation_token: tool_cancellation.child_token(),
                 };
@@ -3798,10 +3859,9 @@ async fn try_run_sampling_request(
                 }
                 if let Some(mut turn_item) = handle_non_tool_response_item(
                     sess.as_ref(),
-                    &step_context.environments,
                     TurnItemContributorPolicy::Skip,
                     &item,
-                    plan_mode,
+                    &step_context,
                 )
                 .await
                 {
@@ -3846,7 +3906,7 @@ async fn try_run_sampling_request(
                     ) {
                         emit_streamed_assistant_text_delta(
                             &sess,
-                            &turn_context,
+                            &step_context,
                             Some(state),
                             item_id,
                             parsed,
@@ -3968,7 +4028,7 @@ async fn try_run_sampling_request(
                 }
                 flush_assistant_text_segments_all(
                     &sess,
-                    &turn_context,
+                    &step_context,
                     plan_mode_state.as_mut(),
                     &mut assistant_message_stream_parsers,
                 )
@@ -4049,7 +4109,7 @@ async fn try_run_sampling_request(
                         let parsed = assistant_message_stream_parsers.parse_delta(&item_id, &delta);
                         emit_streamed_assistant_text_delta(
                             &sess,
-                            &turn_context,
+                            &step_context,
                             plan_mode_state.as_mut(),
                             &item_id,
                             parsed,
@@ -4061,6 +4121,7 @@ async fn try_run_sampling_request(
                             turn_id: turn_context.sub_id.clone(),
                             item_id,
                             delta,
+                            content_format: None,
                         };
                         sess.send_event(&turn_context, EventMsg::AgentMessageContentDelta(event))
                             .await;
@@ -4081,7 +4142,7 @@ async fn try_run_sampling_request(
                     Some(call_id) => call_id,
                     None => active_call_id.clone(),
                 };
-                if let Some(event) = consumer.consume_diff(turn_context.as_ref(), call_id, &delta) {
+                if let Some(event) = consumer.consume_diff(step_context.as_ref(), call_id, &delta) {
                     sess.send_event(&turn_context, event).await;
                 }
             }
@@ -4189,7 +4250,7 @@ async fn try_run_sampling_request(
     drop(sampling_timing_guard);
     flush_assistant_text_segments_all(
         &sess,
-        &turn_context,
+        &step_context,
         plan_mode_state.as_mut(),
         &mut assistant_message_stream_parsers,
     )

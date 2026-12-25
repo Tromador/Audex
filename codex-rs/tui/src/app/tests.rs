@@ -1,8 +1,5 @@
 //! App-level orchestration tests for the TUI.
 
-#[path = "tests/terminal_size_telemetry_tests.rs"]
-mod terminal_size_telemetry_tests;
-
 #[path = "tests/conversation_width_tests.rs"]
 mod conversation_width_tests;
 
@@ -40,6 +37,8 @@ mod buffered_replay;
 mod cloud_feedback;
 #[path = "tests/command_auth_daybreak_tests.rs"]
 mod command_auth_daybreak;
+#[path = "tests/config_toggles_tests.rs"]
+mod config_toggles_tests;
 #[path = "tests/connector_policy.rs"]
 mod connector_policy;
 #[path = "tests/disconnect_tests.rs"]
@@ -5164,6 +5163,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         memory_citation: None,
         delivery: None,
         questions: None,
+        intelligent_ui: None,
     };
     // The transport may drop ItemCompleted and the last delta; TurnCompleted still carries the answer.
     app.enqueue_thread_notification(
@@ -7226,6 +7226,7 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0,
@@ -7488,6 +7489,7 @@ async fn inactive_thread_started_notification_initializes_replay_session() -> Re
     model.model = "gpt-agent".into();
     model.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
         daybreak_availability: Default::default(),
+        has_unknown_cyber_programs: false,
         cyber: vec![codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue],
     });
     crate::chatwidget::tests::helpers::set_test_model_catalog(&mut app.chat_widget, vec![model]);
@@ -9138,112 +9140,7 @@ async fn ctrl_l_preserves_the_transcript_and_draft_after_clearing_the_screen() -
 }
 
 async fn make_test_app() -> Box<App> {
-    let (mut chat_widget, app_event_tx, _rx, _op_rx) =
-        boxed_future!(make_chatwidget_manual_with_sender()).await;
-    let test_codex_home = chat_widget.test_codex_home.take();
-    let config = chat_widget.config_ref().clone();
-    let file_search = FileSearchManager::new(config.cwd.to_path_buf(), app_event_tx.clone());
-    let model = get_model_offline_for_tests(config.model.as_deref());
-    let session_telemetry = test_session_telemetry(&config, model.as_str());
-
-    Box::new(App {
-        statusline_picker: None,
-        statusline_metrics: Default::default(),
-        provider_writes: HashMap::new(),
-        realtime_call_client: Arc::default(),
-        feature_write_lock: Arc::default(),
-        voice_settings_pending: false,
-        config_notification_test_generation: 0,
-        config_notification_test_pending: None,
-        model_catalog: chat_widget.model_catalog(),
-        session_telemetry,
-        terminal_size_tags: Vec::new(),
-        backend_event_generations: HashMap::new(),
-        app_event_tx,
-        model_offers: Default::default(),
-        thread_views: ThreadViews::new(Default::default(), chat_widget),
-        workspace_command_runner: None,
-        backend_preference_context: backend_selection::BackendPreferenceContext::new(
-            &config,
-            Some(config.cwd.to_path_buf()),
-        ),
-        launch_cwd: config.cwd.to_path_buf(),
-        runtime_working_directory_override: None,
-        local_settings: crate::test_support::client_settings(&config),
-        config,
-        cli_kv_overrides: Vec::new(),
-        harness_overrides: ConfigOverrides::default(),
-        loader_overrides: LoaderOverrides::without_managed_config_for_tests(),
-        cloud_config_bundle: CloudConfigBundleLoader::default(),
-        runtime_approval_policy_override: None,
-        runtime_approvals_reviewer_override: None,
-        runtime_permission_profile_override: None,
-        file_search,
-        conversation_frame: Default::default(),
-        overlay: None,
-        retained_analytics: None,
-        pending_thread_switch_resets: 0,
-        pending_input_drain: None,
-        enhanced_keys_supported: false,
-        keymap: crate::keymap::RuntimeKeymap::defaults(),
-        key_chord_matcher: crate::keymap::KeyChordMatcher::default(),
-        routed_key_activation: None,
-        status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
-        terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
-        feedback: codex_feedback::CodexFeedback::new(),
-        tui_log_dir: Default::default(),
-        feedback_audience: FeedbackAudience::External,
-        environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
-        app_server_target: crate::AppServerTarget::Embedded,
-        reconnect: Default::default(),
-        pending_right_click_paste: None,
-        right_click_paste_environment: super::right_click_paste::PasteEnvironment {
-            platform_default: true,
-            ssh: false,
-            wsl: false,
-            owner: crate::terminal_capabilities::PasteOwner::Application,
-        },
-        daemon_cli_executable: None,
-        pending_update_action: None,
-        daemon_restart: None,
-        remote_control_pending: false,
-        pending_shutdown_exit_thread_id: None,
-        windows_sandbox: WindowsSandboxState::default(),
-        threads: Default::default(),
-        background_voice: None,
-        cloud_title_shutdown: Default::default(),
-        backend_registry: Default::default(),
-        agents_overview: Default::default(),
-        saved_openings: Default::default(),
-        model_preview_load: None,
-        zoomed_thread: None,
-        exact_sidebar_width: None,
-        divider_drag: None,
-        pane_resize: None,
-        passive_link_drag: None,
-        sidebar_press: None,
-        dynamic_tool_status_updates: tokio::sync::broadcast::channel(/*capacity*/ 64).0,
-        audits: Default::default(),
-        pending_startup_thread_start: false,
-        pending_server_version_notice: None,
-        pending_open_resume_picker: false,
-        pending_managed_worktree_creation: false,
-        pending_working_directory_change: None,
-        pending_start_managed_worktree: None,
-        pending_managed_worktree_created: None,
-        pending_managed_worktree_transition: None,
-        pending_managed_worktree_attach: None,
-        startup_protected_input_boundary: false,
-        startup_pending_protected_request: false,
-        account_email_request_id: None,
-        rate_limit_hard_stop_generation: 0,
-        rate_limit_refresh_state: Default::default(),
-        pending_mcp_login_start: None,
-        active_mcp_login_ids: HashMap::new(),
-        pending_plugin_enabled_writes: HashMap::new(),
-        pending_hook_enabled_writes: HashMap::new(),
-        _test_codex_home: test_codex_home,
-    })
+    make_test_app_with_channels().await.0
 }
 
 pub(super) async fn make_test_app_with_channels() -> (
@@ -9271,7 +9168,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             config_notification_test_pending: None,
             model_catalog: chat_widget.model_catalog(),
             session_telemetry,
-            terminal_size_tags: Vec::new(),
+            terminal_size_tags: Default::default(),
             backend_event_generations: HashMap::new(),
             app_event_tx,
             model_offers: Default::default(),
@@ -9327,6 +9224,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             background_voice: None,
             cloud_title_shutdown: Default::default(),
             backend_registry: Default::default(),
+            navigation: Default::default(),
             agents_overview: Default::default(),
             saved_openings: Default::default(),
             model_preview_load: None,
@@ -9354,8 +9252,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             rate_limit_refresh_state: Default::default(),
             pending_mcp_login_start: None,
             active_mcp_login_ids: HashMap::new(),
-            pending_plugin_enabled_writes: HashMap::new(),
-            pending_hook_enabled_writes: HashMap::new(),
+            pending_toggles: Default::default(),
             _test_codex_home: test_codex_home,
         }),
         rx,
@@ -9389,17 +9286,13 @@ async fn thread_goal_pause_and_resume_without_a_goal_explain_how_to_create_one()
             description: "Continue working".into(),
         });
     server.bootstrap(&app.config).await?;
-    server.set_available_models(vec![model.clone()]);
-    let mut changed = app.config.clone();
-    changed.model_catalog = Some(Default::default());
-    assert!(!server.persistent_available_for_new_chat(
-        &changed,
-        &changed.model_provider_id,
-        changed.model.as_deref(),
-        /*catalog*/ None,
-    ));
+    server.catalogs.insert(
+        Some(app.config.model_provider_id.clone()),
+        vec![model.clone()],
+        /*definition*/ None,
+    );
     let migrated = server.start_thread(&app.config).await?.session.thread_id;
-    server.set_available_models(Vec::new());
+    server.catalogs.clear();
     app.bind_thread_view(Some(migrated));
     app.chat_widget
         .set_model(crate::model_catalog::LUNA_RESERVE_MODEL);
@@ -10452,6 +10345,7 @@ fn agent_message_delta_notification(
         turn_id: turn_id.to_string(),
         item_id: item_id.to_string(),
         delta: delta.to_string(),
+        delta_encoded: None,
     })
 }
 
@@ -12244,6 +12138,7 @@ async fn replay_thread_snapshot_replays_turn_history_in_order() {
                             memory_citation: None,
                             delivery: None,
                             questions: None,
+                            intelligent_ui: None,
                         }),
                     ],
                     status: TurnStatus::Completed,

@@ -69,6 +69,7 @@ const COMPOSER_EDIT_ONLY: u64 = 1 << 31;
 const CLOUD_ENVIRONMENT_SELECTION: u64 = 1 << 32;
 const COMPOSER_SUBMIT: u64 = 1 << 33;
 const CHAT_SCROLL: u64 = 1 << 34;
+const VIEW_NAVIGATION: u64 = 1 << 35;
 
 const TRANSCRIPT_BROWSING: u64 = 1 << 14;
 
@@ -108,6 +109,14 @@ impl KeymapContextSet {
     /// Add only the detail-close action to an owned composer path.
     pub(crate) const fn with_transcript_close(self) -> Self {
         Self(self.0 | context_bit(KeymapContext::Pager) | TRANSCRIPT_CLOSE)
+    }
+
+    pub(crate) const fn with_view_navigation(self) -> Self {
+        Self(self.0 | VIEW_NAVIGATION)
+    }
+
+    pub(crate) const fn allows_view_navigation(self) -> bool {
+        self.0 & VIEW_NAVIGATION != 0
     }
 
     pub(crate) const fn with_chat_scroll(self) -> Self {
@@ -273,11 +282,15 @@ impl KeymapContextSet {
                 _ => {}
             }
         }
+        if action.is_view_navigation() {
+            return self.allows_view_navigation();
+        }
         if action.is_side_pane() {
             let required = match action.action {
                 "focus_pane_left" | "focus_pane_right" => PANE_DIRECTION,
                 "move_divider_left" | "move_divider_right" => FOCUSED_SIDE_PANE,
                 "toggle_pane_zoom" => OPEN_PANE,
+                "close_sidebar_tab" => SIDE_PANE | FOCUSED_SIDEBAR,
                 "sidebar_up" | "sidebar_down" => FOCUSED_SIDEBAR,
                 "equalize_pane_widths"
                 | "minimize_pane_width"

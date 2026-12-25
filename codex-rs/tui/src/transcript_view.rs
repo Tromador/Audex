@@ -47,6 +47,7 @@ use codex_utils_path_uri::PathUri;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position as ScreenPosition;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::Clear;
@@ -157,6 +158,7 @@ pub(crate) struct TranscriptView {
     detailed: bool,
     mode: HistoryRenderMode,
     pub(crate) history: TranscriptHistoryState,
+    pub(crate) preloaded_cloud: bool,
     highlight: Option<usize>,
     saved_position: Option<Position>,
     unseen_activity: bool,
@@ -215,6 +217,7 @@ impl Default for TranscriptView {
             detailed: false,
             mode: HistoryRenderMode::Rich,
             history: TranscriptHistoryState::Idle,
+            preloaded_cloud: false,
             highlight: None,
             saved_position: None,
             unseen_activity: false,
@@ -571,11 +574,11 @@ impl TranscriptView {
         }
         self.paint_dot_focus(buf, cells);
         self.render_selection(buf);
-        self.render_select_cursor(buf);
         if self.history == TranscriptHistoryState::LoadingBeginning && self.is_following() {
             self.scroll(current_cells, /*rows*/ 0);
         }
         self.render_search(buf);
+        self.render_select_cursor(buf);
     }
 
     pub(crate) fn has_document_link_at(&self, pointer: ScreenPosition) -> bool {
@@ -676,14 +679,25 @@ impl TranscriptView {
         }
     }
 
-    pub(crate) fn paint_document_links(&self, buf: &mut Buffer, pointer: Option<ScreenPosition>) {
-        let Some(pointer) = pointer.filter(|&pointer| {
-            !self.has_active_interaction() && self.has_document_link_at(pointer)
-        }) else {
-            return;
-        };
-        for area in self.link_areas_at(pointer) {
-            buf.set_style(area, ratatui::style::Style::default().bold());
+    pub(crate) fn paint_link_hover(buf: &mut Buffer, areas: &[Rect]) {
+        for point in areas.iter().copied().flat_map(Rect::positions) {
+            let cell = &mut buf[point];
+            // Find uses reverse video without an underline to distinguish matches from code.
+            if !cell.modifier.contains(Modifier::REVERSED) {
+                cell.modifier.remove(Modifier::UNDERLINED);
+            }
+        }
+    }
+
+    pub(crate) fn highlight_link(buf: &mut Buffer, areas: &[Rect]) {
+        for point in areas.iter().copied().flat_map(Rect::positions) {
+            let cell = &mut buf[point];
+            // A Find hit already uses reverse video. Keep the match visible within the link.
+            if cell.modifier.contains(Modifier::REVERSED) {
+                cell.modifier.toggle(Modifier::BOLD);
+                cell.modifier.remove(Modifier::UNDERLINED);
+            }
+            cell.modifier.insert(Modifier::REVERSED);
         }
     }
 
@@ -968,6 +982,13 @@ impl TranscriptView {
             self.cancel_beginning();
         }
         self.scroll_rows(cells, rows);
+        self.prefetch_on_scroll(rows);
+    }
+
+    fn prefetch_on_scroll(&mut self, rows: isize) {
+        if rows < 0 && self.preloaded_cloud && self.history_scroll == HistoryScroll::Idle {
+            self.history_scroll = HistoryScroll::Prefetch;
+        }
     }
 
     fn scroll_rows(&mut self, cells: &[Arc<dyn HistoryCell>], rows: isize) {
@@ -1107,10 +1128,24 @@ impl TranscriptView {
     }
 
     pub(crate) fn needs_history(&mut self, cells: &[Arc<dyn HistoryCell>]) -> bool {
+        // Selecting text can also pin the reader near the start. Only scrolling
+        // up should turn a bounded Cloud fill into manual history paging.
         self.search.needs_history(self.history)
             || (self.search.allows_viewport_paging()
+                && (!self.preloaded_cloud || self.history_scroll != HistoryScroll::Idle)
                 && !matches!(self.history_scroll, HistoryScroll::Revealing { .. })
                 && self.near_start(cells))
+    }
+
+    /// A partial conversation is bottom-aligned, so its spare rows are above the first message.
+    pub(crate) fn has_room_for_history(&self) -> bool {
+        self.history == TranscriptHistoryState::Partial
+            && self.turn_details.is_some()
+            && !self.detailed
+            && self.mode == HistoryRenderMode::Rich
+            && self.is_following()
+            && !self.area.is_empty()
+            && self.rows_area.height < self.area.height
     }
 
     pub(crate) fn near_start(&mut self, cells: &[Arc<dyn HistoryCell>]) -> bool {

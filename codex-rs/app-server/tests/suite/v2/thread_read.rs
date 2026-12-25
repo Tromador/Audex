@@ -666,6 +666,7 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
             history_base: None,
             last_inherited_turn_id: None,
@@ -734,6 +735,8 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 paginated_completed_item(
@@ -750,6 +753,8 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 paginated_completed_item(
@@ -766,6 +771,8 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 paginated_turn_completed("turn-1"),
@@ -2467,6 +2474,8 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        content_format: None,
+                        rendering: None,
                     }),
                 ),
                 paginated_completed_item(
@@ -2534,6 +2543,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
         ]
         .into_iter()
@@ -2767,6 +2777,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 },
             ]
             .into_iter()
@@ -3019,6 +3030,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
                         memory_citation: None,
                         delivery: None,
                         questions: None,
+                        intelligent_ui: None,
                     },
                     started_at_ms: Some(0),
                     completed_at_ms: Some(1)
@@ -3436,6 +3448,7 @@ async fn create_paginated_thread_with_images(
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
             history_base: None,
             last_inherited_turn_id: None,
@@ -3559,6 +3572,7 @@ async fn seed_pathless_store_thread(
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: Default::default(),
             history_base: None,
             last_inherited_turn_id: None,
