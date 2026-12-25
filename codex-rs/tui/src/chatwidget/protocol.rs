@@ -202,7 +202,12 @@ impl ChatWidget {
                         MisalignmentTurnSource::ServerNotification,
                     );
                 }
+                let follow_up = replay_kind.is_none()
+                    && std::mem::take(&mut self.turn_lifecycle.follow_up_pending_start);
                 if let Some(editor) = &mut self.bottom_pane.questions {
+                    if follow_up {
+                        editor.follow_up_started(&notification.turn.id);
+                    }
                     editor.expire_before_turn(&notification.turn.id);
                 }
                 self.turn_lifecycle.record_question_turn(&notification.turn);

@@ -38,6 +38,8 @@ pub(super) struct TurnLifecycleState {
     pub(super) completing_turn_id: Option<String>,
     /// The owner of the local question draft is independent of the activity indicator.
     pub(super) question_turn: Option<QuestionTurn>,
+    /// The submission awaiting its live start came from Audex, not the operator.
+    pub(super) follow_up_pending_start: bool,
     pub(super) steer_hint: SteerHint,
     /// A live or restored turn makes the parent available for side-chat creation.
     pub(super) has_turn_history: bool,
@@ -63,6 +65,7 @@ impl TurnLifecycleState {
             last_turn_id: None,
             completing_turn_id: None,
             question_turn: None,
+            follow_up_pending_start: false,
             steer_hint: SteerHint::Hidden,
             has_turn_history: false,
             admitted_turn_id: None,
@@ -166,6 +169,7 @@ impl TurnLifecycleState {
         self.finish();
         self.last_turn_id = None;
         self.question_turn = None;
+        self.follow_up_pending_start = false;
         self.elapsed_at_idle = None;
         self.has_turn_history = false;
         self.admitted_turn_id = None;

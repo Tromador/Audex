@@ -640,6 +640,8 @@ impl ChatWidget {
             // Pin the submitted selection, including a staged Cloud effort, before TurnStarted.
             self.turn_lifecycle.persistent_turn =
                 self.selected_model_and_effort().1 == Some(ReasoningEffortConfig::Persistent);
+            self.turn_lifecycle.follow_up_pending_start =
+                matches!(source, UserMessageSource::InternalFollowUp(_));
             self.input_queue.user_turn_pending_start = true;
             self.input_queue.pending_user_message_client_id = Some(client_user_message_id.clone());
             self.input_queue.pending_user_message_history_record = Some(history_record.clone());

@@ -273,8 +273,10 @@ impl ChatWidget {
             return;
         };
         let mut completed = None;
+        // The outcome of Audex's own follow-up does not settle an earlier turn's question.
         if let Some(turn) = &saved.async_turn_id
             && let Some(latest) = &self.turn_lifecycle.question_turn
+            && !saved.is_follow_up(&latest.id)
         {
             if *turn != latest.id
                 || matches!(latest.status, TurnStatus::Failed | TurnStatus::Interrupted)

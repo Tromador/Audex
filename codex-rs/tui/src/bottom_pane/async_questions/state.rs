@@ -61,6 +61,7 @@ impl AsyncQuestions {
         }
         if was_empty {
             self.state.async_turn_id = None;
+            self.state.follow_up_turn = None;
             self.state.current_idx = 0;
             self.restore_current_draft();
         }
@@ -311,8 +312,15 @@ impl AsyncQuestions {
     }
 
     pub(crate) fn expire_before_turn(&mut self, turn_id: &str) {
-        if self.turn_id().is_some_and(|id| id != turn_id) {
+        if self.turn_id().is_some_and(|id| id != turn_id) && !self.state.is_follow_up(turn_id) {
             self.clear_pending();
+        }
+    }
+
+    /// Audex started this turn by itself, so it does not supersede the open questions.
+    pub(crate) fn follow_up_started(&mut self, turn_id: &str) {
+        if !self.state.pending.is_empty() {
+            self.state.follow_up_turn = Some(turn_id.to_owned());
         }
     }
 
@@ -355,9 +363,14 @@ impl QuestionState {
         self.completed_turn = None;
         self.async_turn_id = None;
         self.async_turn_started_at = None;
+        self.follow_up_turn = None;
         self.pending.clear();
         self.current_idx = 0;
         self.expanded = false;
+    }
+
+    pub(crate) fn is_follow_up(&self, turn_id: &str) -> bool {
+        self.follow_up_turn.as_deref() == Some(turn_id)
     }
 
     pub(crate) fn with_turn(mut self, turn: Option<&str>) -> Self {

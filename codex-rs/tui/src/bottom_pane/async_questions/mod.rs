@@ -1,6 +1,7 @@
 //! Inline editing for asynchronous questions. Legacy request_user_input keeps its own overlay.
 //! Local submissions and committed desktop replies remove questions; arrival never steals focus.
-//! Completion keeps requests with local drafts answerable until another turn starts.
+//! Completion keeps requests with local drafts answerable until another turn starts,
+//! other than a follow-up that Audex submits by itself.
 
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::CancellationEvent;
@@ -71,6 +72,8 @@ pub(crate) struct QuestionState {
     pub(crate) async_turn_started_at: Option<i64>,
     answered_ids: HashSet<String>,
     completed_turn: Option<String>,
+    /// A turn Audex started by itself, which must not discard an unfinished answer.
+    follow_up_turn: Option<String>,
 }
 
 pub(crate) struct QuestionSubmission {

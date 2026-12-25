@@ -140,8 +140,6 @@ async fn audit_completion_preserves_pending_question_answer_and_normal_queue_ord
             );
 
             app.chat_widget.handle_server_notification(serde_json::from_value(json!({"method":"turn/completed","params":{"threadId":thread.to_string(),"turn":{"id":"active","status":"completed","items":[]}}})).unwrap(), None);
-            let recovered = "Operator draft\n\n> Which environment?\n\nPartly entered answer";
-            assert_eq!(app.chat_widget.composer_text_with_pending(), recovered);
             let sent = std::iter::from_fn(|| ops.try_recv().ok())
                 .filter_map(|op| match op {
                     AppCommand::UserTurn { items, .. } => {
@@ -170,7 +168,117 @@ async fn audit_completion_preserves_pending_question_answer_and_normal_queue_ord
                 assert!(sent[0].contains("Compare completed audit:"));
             }
             assert!(app.chat_widget.queued_user_message_texts().is_empty());
-            assert_eq!(app.chat_widget.composer_text_with_pending(), recovered);
+            app.chat_widget.handle_server_notification(serde_json::from_value(json!({"method":"turn/started","params":{"threadId":thread.to_string(),"turn":{"id":"comparison","status":"inProgress","items":[]}}})).unwrap(), None);
+            app.chat_widget.handle_server_notification(serde_json::from_value(json!({"method":"turn/completed","params":{"threadId":thread.to_string(),"turn":{"id":"comparison","status":"completed","items":[]}}})).unwrap(), None);
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "Operator draft"
+            );
+            // The operator's own queued message supersedes the question; the comparison does not.
+            assert_eq!(
+                app.chat_widget.needs_question_answer_history(),
+                !earlier_queued
+            );
+            if !earlier_queued {
+                if collapsed {
+                    app.chat_widget
+                        .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+                }
+                let panel = crate::chatwidget::tests::helpers::render_bottom_popup(
+                    &app.chat_widget,
+                    /*width*/ 80,
+                );
+                assert!(panel.contains("Which environment?"), "{panel}");
+                assert!(panel.contains("Partly entered answer"), "{panel}");
+                app.chat_widget.handle_key_event(KeyCode::Enter.into());
+                let answers = std::iter::from_fn(|| ops.try_recv().ok())
+                    .filter_map(|op| match op {
+                        AppCommand::UserTurn { items, .. } => {
+                            Some(serde_json::to_string(&items).unwrap())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(answers.len(), 1);
+                assert!(answers[0].contains("Which environment?"));
+                assert!(answers[0].contains("Partly entered answer"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unfinished_answer_survives_any_comparison_outcome_and_a_thread_switch() {
+    use crate::app::thread_events::ThreadEventStore;
+    use codex_app_server_protocol::ServerNotification;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let turn = |thread: ThreadId, id: &str, status: &str| -> ServerNotification {
+        let method = if status == "inProgress" {
+            "turn/started"
+        } else {
+            "turn/completed"
+        };
+        serde_json::from_value(json!({"method":method,"params":{"threadId":thread.to_string(),"turn":{"id":id,"status":status,"items":[]}}})).unwrap()
+    };
+    for outcome in ["completed", "failed", "interrupted"] {
+        for switch_threads in [false, true] {
+            let (mut app, _events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+            let thread = ThreadId::new();
+            app.bind_thread_view(Some(thread));
+            app.bind_task_root(thread);
+            app.thread_views
+                .current_mut()
+                .chat_widget
+                .handle_thread_session(crate::app::tests::test_thread_session(
+                    thread,
+                    app.config.cwd.to_path_buf(),
+                ));
+            app.chat_widget
+                .handle_server_notification(turn(thread, "active", "inProgress"), None);
+            app.chat_widget.handle_server_notification(
+                serde_json::from_value(json!({"method":"item/completed","params":{"threadId":thread.to_string(),"turnId":"active","completedAtMs":0,"item":{"type":"agentMessage","id":"question","text":"","questions":[{"title":"Which environment?","options":null}]}}})).unwrap(),
+                None,
+            );
+            app.chat_widget
+                .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+            app.chat_widget.handle_paste("Partly entered answer".into());
+            app.chat_widget
+                .handle_server_notification(turn(thread, "active", "completed"), None);
+
+            // The audit finishes while the answer is still open and nothing else is running.
+            let run = completed_fixture();
+            app.audits
+                .awaiting_comparison
+                .insert((thread, run.run_id.clone()));
+            app.audit_updated(thread, &run, None);
+            app.chat_widget
+                .handle_server_notification(turn(thread, "comparison", "inProgress"), None);
+            if switch_threads {
+                let mut store = ThreadEventStore::new(/*capacity*/ 16);
+                store.input_state = app.chat_widget.capture_thread_input_state();
+                store.push_notification(turn(thread, "comparison", outcome));
+                app.chat_widget = crate::chatwidget::tests::make_chatwidget_manual_with_sender()
+                    .await
+                    .0;
+                app.replay_thread_snapshot(store.snapshot(), /*resume_restored_queue*/ false);
+            } else {
+                app.chat_widget
+                    .handle_server_notification(turn(thread, "comparison", outcome), None);
+            }
+            let panel = crate::chatwidget::tests::helpers::render_bottom_popup(
+                &app.chat_widget,
+                /*width*/ 80,
+            );
+            assert!(
+                panel.contains("Partly entered answer"),
+                "{outcome} switch={switch_threads}\n{panel}"
+            );
+
+            // Any other new turn still supersedes the question.
+            app.chat_widget
+                .handle_server_notification(turn(thread, "unrelated", "inProgress"), None);
+            assert!(!app.chat_widget.needs_question_answer_history());
         }
     }
 }
